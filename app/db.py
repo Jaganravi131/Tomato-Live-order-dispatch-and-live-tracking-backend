@@ -1,9 +1,23 @@
+import ssl
 from collections.abc import AsyncIterator
 from functools import lru_cache
 
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
+
+
+def _async_database_url(database_url: str) -> URL:
+    url = make_url(database_url)
+    if url.drivername in {"postgres", "postgresql"}:
+        url = url.set(drivername="postgresql+asyncpg")
+    if url.drivername == "postgresql+asyncpg":
+        query = dict(url.query)
+        query.pop("channel_binding", None)
+        query.pop("sslmode", None)
+        url = url.set(query=query)
+    return url
 
 
 @lru_cache
@@ -11,7 +25,11 @@ def get_engine():
     database_url = get_settings().database_url
     if not database_url:
         raise RuntimeError("DATABASE_URL is not configured")
-    return create_async_engine(database_url, pool_pre_ping=True)
+    return create_async_engine(
+        _async_database_url(database_url),
+        pool_pre_ping=True,
+        connect_args={"ssl": ssl.create_default_context()},
+    )
 
 
 @lru_cache
