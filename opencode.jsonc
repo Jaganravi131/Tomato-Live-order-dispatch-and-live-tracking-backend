@@ -1,0 +1,9 @@
+{
+  "mcp": {
+    "Neon": {
+      "type": "remote",
+      "url": "https://mcp.neon.tech/mcp?projectId=odd-cherry-96296624",
+      "enabled": true
+    }
+  }
+}

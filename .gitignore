@@ -9,3 +9,5 @@ htmlcov/
 dist/
 build/
 *.egg-info/
+.neon
+.env.local
