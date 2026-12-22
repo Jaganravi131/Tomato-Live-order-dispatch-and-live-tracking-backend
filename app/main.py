@@ -11,6 +11,7 @@ from app.api.auth import ensure_admin
 from app.core.errors import register_error_handlers
 from app.models import auth as _auth_models  # noqa: F401
 from app.models import orders as _order_models  # noqa: F401
+from app.services.dispatch import run_worker_forever
 from app.services.locations import location_loops
 
 logger = logging.getLogger("tomato.startup")
@@ -55,17 +56,22 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         logger.exception("startup: redis unavailable; continuing degraded: %s", exc)
 
     stop_locations = asyncio.Event()
+    stop_dispatch = asyncio.Event()
     location_task = None
+    worker_task = None
     try:
         logger.info("startup: redis location loops starting")
         location_task = asyncio.create_task(location_loops(stop_locations))
-        logger.info("startup: location loops started")
-        logger.info("startup: worker skipped until dispatch slice; health may start")
+        worker_task = asyncio.create_task(run_worker_forever(stop_dispatch))
+        logger.info("startup: location loops and dispatch worker started")
         yield
     finally:
         stop_locations.set()
+        stop_dispatch.set()
         if location_task is not None:
             await location_task
+        if worker_task is not None:
+            await worker_task
         await db.dispose_engine()
         await redis.close_client()
 

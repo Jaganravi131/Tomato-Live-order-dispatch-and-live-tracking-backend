@@ -163,8 +163,31 @@ async def sweeper(session_factory=None) -> int:
         if not riders:
             return 0
 
+        from app.models.orders import Job, Offer, Order
+
         for rider in riders:
             rider.status = "offline"
+            pending_offers = (
+                await session.scalars(
+                    select(Offer).where(Offer.rider_id == rider.id, Offer.status == "pending")
+                )
+            ).all()
+            for offer in pending_offers:
+                offer.status = "expired"
+                order = await session.scalar(select(Order).where(Order.id == offer.order_id))
+                if order and order.status == "READY" and order.assigned_rider_id is None:
+                    session.add(
+                        Job(
+                            type="dispatch",
+                            payload={
+                                "order_id": order.id,
+                                "radius_idx": 0,
+                                "exclude": [rider.id],
+                                "attempts": 0,
+                            },
+                            run_at=datetime.now(UTC),
+                        )
+                    )
         await session.commit()
 
         redis_module = __import__("app.redis", fromlist=["get_client"])
