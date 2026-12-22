@@ -266,7 +266,7 @@ async def run_simulation(
                                 client, f"/api/riders/{rider_id}/offers", token, "list offers"
                             )
                         )["offers"]
-                    except RuntimeError:
+                    except (RuntimeError, httpx.HTTPError):
                         offers = []
 
                     for offer in offers:
