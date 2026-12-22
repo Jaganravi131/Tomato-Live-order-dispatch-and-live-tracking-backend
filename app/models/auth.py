@@ -31,6 +31,7 @@ class Restaurant(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     lat: Mapped[float] = mapped_column(Float, nullable=False)
     lng: Mapped[float] = mapped_column(Float, nullable=False)
+    prep_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
 
     user: Mapped["User"] = relationship(back_populates="restaurant")
 

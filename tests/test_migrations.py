@@ -171,6 +171,12 @@ async def test_all_migrations_upgrade_on_real_postgresql():
         await engine.dispose()
 
 
+def test_tracking_revision_adds_prep_minutes():
+    source = open("alembic/versions/0004_tracking_prep_minutes.py", encoding="utf-8").read()
+    assert '"prep_minutes" not in columns' in source
+    assert 'server_default="10"' in source
+
+
 def test_dispatch_revision_adds_assignments_and_offers():
     source = open("alembic/versions/0003_dispatch_assignments_offers.py", encoding="utf-8").read()
     assert "CREATE UNIQUE INDEX uq_assignment_active_order" in source
