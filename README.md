@@ -128,6 +128,43 @@ Local run (`pytest -q`):
 
 CI workflow: `.github/workflows/ci.yml` runs Ruff and pytest against SQLite + a `postgres:16` service (used by the PostgreSQL migration test).
 
+### Simulator run (live) — 2026-12-22
+
+Target: `https://tomato-live-api-6e68.onrender.com` (Render free instance, Singapore).
+
+```bash
+python scripts/simulate.py --base https://tomato-live-api-6e68.onrender.com --orders 200 --riders 100 --db-url "$env:DATABASE_URL"
+```
+
+```text
+Tomato Live simulation summary
+-----------------------------------------------
+orders                          : 200
+riders                          : 100
+delivered                       : 200/200
+assignments                     : 200
+double assignments              : 0
+capacity violations             : 0
+READY->offer samples            : 200
+p50 READY->offer (s)            : 0.698
+p95 READY->offer (s)            : 1.586
+max READY->offer (s)            : 2.11
+DB double assignment rows       : 0
+DB active_load != COUNT(active) : 0
+DB over-capacity riders         : 0
+DB orders not DELIVERED         : 0
+-----------------------------------------------
+ASSERT zero double assignments: PASS (0)
+ASSERT capacity never exceeded: PASS (0)
+ASSERT all orders DELIVERED: PASS (200/200)
+ASSERT p95 READY->offer < target: PASS (1.586s < 2.0s)
+ASSERT DB double assignment == 0: PASS (0)
+ASSERT DB capacity OK: PASS (0)
+ASSERT DB active_load == COUNT(active): PASS (0)
+ASSERT DB all orders DELIVERED: PASS (0)
+RESULT: PASS
+```
+
 ## Deployment note
 
 Render web service (one deployable):
