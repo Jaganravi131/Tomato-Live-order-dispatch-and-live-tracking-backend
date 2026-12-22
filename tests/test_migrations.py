@@ -127,12 +127,58 @@ def test_missing_columns_helper_compiles_model_types_for_postgres():
     assert "information_schema" not in source
 
 
+@pytest.mark.skipif(
+    not os.getenv("TEST_DATABASE_URL"),
+    reason="TEST_DATABASE_URL is required for real PostgreSQL migration proof",
+)
+@pytest.mark.asyncio
+async def test_all_migrations_upgrade_on_real_postgresql():
+    url = os.environ["TEST_DATABASE_URL"]
+    result = _run_alembic(url)
+    assert result.returncode == 0, result.stderr
+
+    engine_url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    engine = create_async_engine(engine_url)
+    try:
+        async with engine.connect() as connection:
+            from sqlalchemy import text
+
+            enums = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT typname FROM pg_type WHERE typname IN "
+                            "('assignment_status', 'offer_status', 'rider_status')"
+                        )
+                    )
+                ).scalars()
+            )
+            assert {"assignment_status", "offer_status", "rider_status"}.issubset(enums)
+
+            indexes = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT indexname FROM pg_indexes "
+                            "WHERE tablename IN ('assignments', 'offers')"
+                        )
+                    )
+                ).scalars()
+            )
+            assert "uq_assignment_active_order" in indexes
+            assert "uq_offer_pending_order" in indexes
+    finally:
+        await engine.dispose()
+
+
 def test_dispatch_revision_adds_assignments_and_offers():
     source = open("alembic/versions/0003_dispatch_assignments_offers.py", encoding="utf-8").read()
     assert "CREATE UNIQUE INDEX uq_assignment_active_order" in source
     assert "CREATE UNIQUE INDEX uq_offer_pending_order" in source
     assert '"assignments"' in source
     assert '"offers"' in source
+    assert "CREATE TYPE IF NOT EXISTS" not in source
+    assert "FROM pg_type WHERE typname" in source
 
 
 def test_enum_repair_revision_uses_model_types_and_rider_status_cast():

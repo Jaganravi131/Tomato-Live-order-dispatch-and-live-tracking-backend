@@ -56,21 +56,57 @@ def upgrade() -> None:
 
     if bind.dialect.name == "postgresql":
         op.execute(
-            "CREATE TYPE IF NOT EXISTS assignment_status AS ENUM ('active', 'completed', 'released')"
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_type WHERE typname = 'assignment_status'
+                ) THEN
+                    CREATE TYPE assignment_status AS ENUM
+                        ('active', 'completed', 'released');
+                END IF;
+            END $$;
+            """
         )
         op.execute(
-            "CREATE TYPE IF NOT EXISTS offer_status AS ENUM ('pending', 'accepted', 'expired', 'declined')"
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_type WHERE typname = 'offer_status'
+                ) THEN
+                    CREATE TYPE offer_status AS ENUM
+                        ('pending', 'accepted', 'expired', 'declined');
+                END IF;
+            END $$;
+            """
         )
-        op.execute("ALTER TABLE assignments ALTER COLUMN status DROP DEFAULT")
-        op.execute(
-            "ALTER TABLE assignments ALTER COLUMN status TYPE assignment_status USING status::assignment_status"
+
+        # SQLAlchemy may report ENUM types as their type object or VARCHAR depending
+        # on whether 0003 just created the table. Re-check through pg_type/udt_name.
+        pg_columns = bind.execute(
+            sa.text(
+                "SELECT table_name, udt_name FROM information_schema.columns "
+                "WHERE table_name IN ('assignments', 'offers') AND column_name = 'status'"
+            )
         )
-        op.execute("ALTER TABLE assignments ALTER COLUMN status SET DEFAULT 'active'")
-        op.execute("ALTER TABLE offers ALTER COLUMN status DROP DEFAULT")
-        op.execute(
-            "ALTER TABLE offers ALTER COLUMN status TYPE offer_status USING status::offer_status"
-        )
-        op.execute("ALTER TABLE offers ALTER COLUMN status SET DEFAULT 'pending'")
+        pg_udt = {row.table_name: row.udt_name for row in pg_columns}
+
+        if pg_udt.get("assignments") not in {"assignment_status"}:
+            op.execute("ALTER TABLE assignments ALTER COLUMN status DROP DEFAULT")
+            op.execute(
+                "ALTER TABLE assignments ALTER COLUMN status "
+                "TYPE assignment_status USING status::text::assignment_status"
+            )
+            op.execute("ALTER TABLE assignments ALTER COLUMN status SET DEFAULT 'active'")
+
+        if pg_udt.get("offers") not in {"offer_status"}:
+            op.execute("ALTER TABLE offers ALTER COLUMN status DROP DEFAULT")
+            op.execute(
+                "ALTER TABLE offers ALTER COLUMN status "
+                "TYPE offer_status USING status::text::offer_status"
+            )
+            op.execute("ALTER TABLE offers ALTER COLUMN status SET DEFAULT 'pending'")
 
     if "uq_assignment_active_order" not in assignment_indexes:
         op.execute(
