@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -10,6 +11,7 @@ from app.api.auth import ensure_admin
 from app.core.errors import register_error_handlers
 from app.models import auth as _auth_models  # noqa: F401
 from app.models import orders as _order_models  # noqa: F401
+from app.services.locations import location_loops
 
 logger = logging.getLogger("tomato.startup")
 
@@ -27,7 +29,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     try:
         logger.info("startup: create tables starting")
         await db.create_tables(timeout_seconds=5.0)
-        logger.info("startup: tables ok: users restaurants riders orders order_events payments jobs")
+        logger.info(
+            "startup: tables ok: users restaurants riders orders order_events payments jobs"
+        )
     except Exception as exc:
         logger.exception("startup: table creation failed: %s", exc)
         raise
@@ -48,10 +52,18 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     except Exception as exc:
         logger.exception("startup: redis unavailable; continuing degraded: %s", exc)
 
-    logger.info("startup: worker skipped until dispatch slice; health may start")
+    stop_locations = asyncio.Event()
+    location_task = None
     try:
+        logger.info("startup: redis location loops starting")
+        location_task = asyncio.create_task(location_loops(stop_locations))
+        logger.info("startup: location loops started")
+        logger.info("startup: worker skipped until dispatch slice; health may start")
         yield
     finally:
+        stop_locations.set()
+        if location_task is not None:
+            await location_task
         await db.dispose_engine()
         await redis.close_client()
 
