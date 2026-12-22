@@ -62,14 +62,14 @@ async def create_eval_actors(
 
     for index in range(payload.riders):
         user = User(
+            id=str(uuid.uuid4()),
             email=f"eval-rider-{run_id}-{index}@example.com",
             password_hash=password_hash,
             role="rider",
             name=f"Eval Rider {index}",
         )
-        session.add(user)
-        await session.flush()
         rider = Rider(
+            id=str(uuid.uuid4()),
             user_id=user.id,
             capacity=payload.rider_capacity,
             active_load=0,
@@ -79,8 +79,7 @@ async def create_eval_actors(
             last_lng=_offset(payload.near.lng, RIDER_SPREAD_DEGREES),
             ewma_speed_kmh=20.0,
         )
-        session.add(rider)
-        await session.flush()
+        session.add_all([user, rider])
         riders.append(
             EvalRider(
                 id=rider.id,
@@ -98,22 +97,21 @@ async def create_eval_actors(
 
     for index in range(payload.restaurants):
         user = User(
+            id=str(uuid.uuid4()),
             email=f"eval-restaurant-{run_id}-{index}@example.com",
             password_hash=password_hash,
             role="restaurant",
             name=f"Eval Restaurant {index}",
         )
-        session.add(user)
-        await session.flush()
         restaurant = Restaurant(
+            id=str(uuid.uuid4()),
             user_id=user.id,
             name=f"Eval Restaurant {index}",
             lat=_offset(payload.near.lat, VENUE_SPREAD_DEGREES),
             lng=_offset(payload.near.lng, VENUE_SPREAD_DEGREES),
             prep_minutes=1,
         )
-        session.add(restaurant)
-        await session.flush()
+        session.add_all([user, restaurant])
         restaurants.append(
             EvalRestaurant(
                 id=restaurant.id,
@@ -130,13 +128,13 @@ async def create_eval_actors(
 
     for index in range(payload.customers):
         user = User(
+            id=str(uuid.uuid4()),
             email=f"eval-customer-{run_id}-{index}@example.com",
             password_hash=password_hash,
             role="customer",
             name=f"Eval Customer {index}",
         )
         session.add(user)
-        await session.flush()
         customers.append(
             EvalCustomer(
                 id=user.id,

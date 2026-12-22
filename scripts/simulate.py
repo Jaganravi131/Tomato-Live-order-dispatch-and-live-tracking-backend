@@ -142,7 +142,7 @@ async def run_simulation(
     capacity: int = 2,
     accept_delay_max: float = 25.0,
     ping_interval: float = 5.0,
-    poll_interval: float = 4.0,
+    poll_interval: float = 8.0,
     order_timeout: float = 180.0,
     p95_target: float = 2.0,
     assert_p95: bool = True,

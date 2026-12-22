@@ -153,6 +153,22 @@ async def publish_rider_ping(
     from app.models.auth import Restaurant, Rider
     from app.models.orders import Assignment, Order
 
+    redis = None
+    mirror = None
+    try:
+        from app.redis import get_client
+
+        redis = get_client()
+        mirror = await redis.get(f"rider:{rider_id}:load")
+    except Exception:
+        pass
+    if mirror is not None:
+        try:
+            if int(mirror) <= 0:
+                return
+        except (TypeError, ValueError):
+            pass
+
     rows = (
         await session.execute(
             select(
@@ -174,6 +190,11 @@ async def publish_rider_ping(
         )
     ).all()
     if not rows:
+        if redis is not None and mirror is None:
+            try:
+                await redis.set(f"rider:{rider_id}:load", 0, ex=3600)
+            except Exception:
+                pass
         return
 
     at = datetime.now(UTC).isoformat()

@@ -83,12 +83,14 @@ async def list_rider_offers(
         )
 
     offers = (
-        await session.scalars(
-            select(Offer).where(
+        await session.execute(
+            select(Offer.id, Offer.order_id).where(
                 Offer.rider_id == rider_id,
                 Offer.status == "pending",
                 Offer.expires_at > datetime.now(UTC),
             )
         )
     ).all()
-    return {"offers": [{"offer_id": offer.id, "order_id": offer.order_id} for offer in offers]}
+    return {
+        "offers": [{"offer_id": offer_id, "order_id": order_id} for offer_id, order_id in offers]
+    }

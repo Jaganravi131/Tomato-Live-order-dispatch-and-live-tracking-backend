@@ -28,12 +28,14 @@ def get_engine():
     if not database_url:
         raise RuntimeError("DATABASE_URL is not configured")
     async_url = _async_database_url(database_url)
-    engine_kwargs = {"pool_pre_ping": True}
+    engine_kwargs = {}
     if async_url.drivername == "postgresql+asyncpg":
         engine_kwargs["connect_args"] = {"ssl": _postgres_ssl(database_url)}
         # Concurrent dispatch workers and HTTP requests share this pool.
         engine_kwargs["pool_size"] = 10
         engine_kwargs["max_overflow"] = 20
+        engine_kwargs["pool_recycle"] = 300
+        engine_kwargs["pool_pre_ping"] = False
     return create_async_engine(async_url, **engine_kwargs)
 
 
