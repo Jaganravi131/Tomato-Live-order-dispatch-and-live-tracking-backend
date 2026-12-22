@@ -274,6 +274,25 @@ async def handle_offer_timeout(job: Job, session: AsyncSession) -> bool:
     return True
 
 
+async def handle_classify(job: Job, session: AsyncSession) -> bool:
+    from app.services.delay import classify_order_delay
+
+    payload = job.payload or {}
+    order_id = str(payload.get("order_id") or "")
+    order = await session.scalar(select(Order).where(Order.id == order_id))
+    if order is None:
+        job.status = "done"
+        await session.commit()
+        return True
+
+    reason = await classify_order_delay(session, order)
+    job.status = "done"
+    job.last_error = None
+    await session.commit()
+    logger.info("delay classified: order=%s reason=%s", order_id, reason)
+    return True
+
+
 async def run_job_once(session_factory=None, worker_id: str | None = None) -> bool:
     factory = session_factory or get_session_factory
     session_maker = resolve_session_maker(factory)
@@ -291,6 +310,8 @@ async def run_job_once(session_factory=None, worker_id: str | None = None) -> bo
                 return await handle_dispatch(current, session)
             if current.type == "offer_timeout":
                 return await handle_offer_timeout(current, session)
+            if current.type == "classify":
+                return await handle_classify(current, session)
             current.status = "done"
             await session.commit()
             return True
