@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -7,16 +8,47 @@ from app import db, redis
 from app.api import auth, eval, health, offers, orders, payments, riders, support, track
 from app.api.auth import ensure_admin
 from app.core.errors import register_error_handlers
-from app.models.base import Base
+from app.models import auth as _auth_models  # noqa: F401
+from app.models import orders as _order_models  # noqa: F401
+
+logger = logging.getLogger("tomato.startup")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    engine = db.get_engine()
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    async with db.get_session_factory()() as session:
-        await ensure_admin(session)
+    logger.info("startup: database check starting")
+    try:
+        await db.check_database(timeout_seconds=5.0)
+        logger.info("startup: db ok")
+    except Exception as exc:
+        logger.exception("startup: db failed: %s", exc)
+        raise
+
+    try:
+        logger.info("startup: create tables starting")
+        await db.create_tables(timeout_seconds=5.0)
+        logger.info("startup: tables ok: users restaurants riders orders order_events payments jobs")
+    except Exception as exc:
+        logger.exception("startup: table creation failed: %s", exc)
+        raise
+
+    try:
+        logger.info("startup: admin seed starting")
+        async with db.get_session_factory()() as session:
+            await ensure_admin(session)
+        logger.info("startup: admin ok")
+    except Exception as exc:
+        logger.exception("startup: admin seed failed: %s", exc)
+        raise
+
+    try:
+        logger.info("startup: redis check starting")
+        await redis.check_redis(timeout_seconds=5.0)
+        logger.info("startup: redis ok")
+    except Exception as exc:
+        logger.exception("startup: redis unavailable; continuing degraded: %s", exc)
+
+    logger.info("startup: worker skipped until dispatch slice; health may start")
     try:
         yield
     finally:

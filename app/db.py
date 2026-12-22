@@ -1,3 +1,4 @@
+import asyncio
 import ssl
 from collections.abc import AsyncIterator
 from functools import lru_cache
@@ -6,6 +7,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
+from app.models.base import Base
 
 
 def _async_database_url(database_url: str) -> URL:
@@ -40,6 +42,24 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
 async def get_db() -> AsyncIterator[AsyncSession]:
     async with get_session_factory()() as session:
         yield session
+
+
+async def check_database(timeout_seconds: float = 5.0) -> None:
+    async def check() -> None:
+        engine = get_engine()
+        async with engine.connect() as connection:
+            await connection.exec_driver_sql("SELECT 1")
+
+    await asyncio.wait_for(check(), timeout=timeout_seconds)
+
+
+async def create_tables(timeout_seconds: float = 5.0) -> None:
+    async def create() -> None:
+        engine = get_engine()
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+    await asyncio.wait_for(create(), timeout=timeout_seconds)
 
 
 async def dispose_engine() -> None:
