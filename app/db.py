@@ -30,8 +30,23 @@ def get_engine():
     async_url = _async_database_url(database_url)
     engine_kwargs = {"pool_pre_ping": True}
     if async_url.drivername == "postgresql+asyncpg":
-        engine_kwargs["connect_args"] = {"ssl": ssl.create_default_context()}
+        engine_kwargs["connect_args"] = {"ssl": _postgres_ssl(database_url)}
     return create_async_engine(async_url, **engine_kwargs)
+
+
+def _postgres_ssl(database_url: str):
+    """Resolve asyncpg ssl arg from the URL's sslmode.
+
+    Hosted Postgres (Neon) requires TLS; local/CI Postgres usually has no TLS
+    and rejects an SSL upgrade, so an unset sslmode lets asyncpg negotiate
+    ("prefer") instead of forcing a TLS context.
+    """
+    sslmode = str(make_url(database_url).query.get("sslmode") or "").lower()
+    if sslmode in {"disable", "allow"}:
+        return False
+    if sslmode in {"require", "verify-ca", "verify-full"}:
+        return ssl.create_default_context()
+    return "prefer"
 
 
 @lru_cache

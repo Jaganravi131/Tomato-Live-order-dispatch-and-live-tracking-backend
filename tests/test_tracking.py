@@ -22,16 +22,17 @@ async def test_track_requires_authentication(test_db):
 
 
 def test_eta_payload_phases_are_deterministic():
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timedelta
 
     now = datetime.now(UTC)
+    created = now + timedelta(seconds=1)
     no_rider = eta_payload(
         status="READY",
         rider_position=None,
         rider_ewma_speed=None,
         restaurant=(12.9, 77.6),
         delivery=(13.0, 77.7),
-        created_at=now,
+        created_at=created,
         prep_minutes=10,
     )
     assert no_rider["phase"] == "no_rider"
