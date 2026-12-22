@@ -78,6 +78,17 @@ async def test_simulator_smoke(file_db, monkeypatch):
         assert all(rider.active_load == 0 for rider in riders)
 
 
+def test_accept_due_at_respects_minimum_and_expiry_window():
+    simulate = _load_simulator()
+    # Fast discovery still waits at least one second.
+    due = simulate.accept_due_at(last_poll_at=100.0, discovered_at=101.0, delay=1.0)
+    assert due == 102.0
+    # A 25s delay anchored at the previous poll stays inside the 30s TTL.
+    due = simulate.accept_due_at(last_poll_at=100.0, discovered_at=108.0, delay=25.0)
+    assert due == 125.0
+    assert due - 100.0 <= 25.0
+
+
 class _NoRedis:
     async def get(self, key):
         return None

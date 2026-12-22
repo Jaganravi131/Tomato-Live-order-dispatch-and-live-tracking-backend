@@ -46,6 +46,17 @@ def percentile(values: list[float], pct: float) -> float:
     return ordered[max(0, min(len(ordered) - 1, index))]
 
 
+def accept_due_at(last_poll_at: float, discovered_at: float, delay: float) -> float:
+    """Anchor the accept delay at the previous empty poll.
+
+    The offer was created after the previous poll query, so scheduling from that
+    earlier timestamp keeps the effective delay within the requested 1-25s range
+    while still landing before the 30s offer expiry. Never accept less than one
+    second after discovering the offer.
+    """
+    return max(discovered_at + 1.0, last_poll_at + delay)
+
+
 @dataclass
 class SimulationResult:
     orders: int
@@ -214,11 +225,13 @@ async def run_simulation(
         async def offer_poll_loop(rider_id: str, token: str) -> None:
             attempted: set[str] = set()
             accept_tasks: set[asyncio.Task] = set()
+            last_poll_at = time.perf_counter()
 
-            async def accept_later(offer: dict) -> None:
+            async def accept_later(offer: dict, due_at: float) -> None:
                 order_id = offer["order_id"]
-                delay = random.uniform(1.0, max(1.0, accept_delay_max))
-                await asyncio.sleep(delay)
+                wait = max(0.0, due_at - time.perf_counter())
+                if wait > 0:
+                    await asyncio.sleep(wait)
                 try:
                     accepted = await _post(
                         client,
@@ -260,6 +273,7 @@ async def run_simulation(
 
             try:
                 while not stop.is_set():
+                    poll_started_at = time.perf_counter()
                     try:
                         offers = (
                             await _get(
@@ -267,19 +281,24 @@ async def run_simulation(
                             )
                         )["offers"]
                     except (RuntimeError, httpx.HTTPError):
-                        offers = []
+                        offers = None
 
-                    for offer in offers:
-                        order_id = offer["order_id"]
-                        if order_id not in first_offer_at:
-                            first_offer_at[order_id] = time.perf_counter()
-                        offer_id = offer["offer_id"]
-                        if offer_id in attempted:
-                            continue
-                        attempted.add(offer_id)
-                        task = asyncio.create_task(accept_later(offer))
-                        accept_tasks.add(task)
-                        task.add_done_callback(accept_tasks.discard)
+                    discovered_at = time.perf_counter()
+                    if offers is not None:
+                        for offer in offers:
+                            order_id = offer["order_id"]
+                            if order_id not in first_offer_at:
+                                first_offer_at[order_id] = time.perf_counter()
+                            offer_id = offer["offer_id"]
+                            if offer_id in attempted:
+                                continue
+                            attempted.add(offer_id)
+                            delay = random.uniform(1.0, max(1.0, accept_delay_max))
+                            due_at = accept_due_at(last_poll_at, discovered_at, delay)
+                            task = asyncio.create_task(accept_later(offer, due_at))
+                            accept_tasks.add(task)
+                            task.add_done_callback(accept_tasks.discard)
+                        last_poll_at = poll_started_at
 
                     await asyncio.sleep(poll_interval)
             finally:
