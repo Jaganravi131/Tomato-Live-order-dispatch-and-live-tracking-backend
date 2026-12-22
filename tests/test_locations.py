@@ -1,16 +1,16 @@
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from app.models.auth import Rider, User
-from app.services.locations import ewma_speed, nearest_rider, sweeper
+from app.services.locations import ewma_speed, nearest_rider, sweeper, write_behind_flush
 
 
 class FakeRedis:
     def __init__(self):
         self.values = {}
         self.geo = {}
-        self.hashes = {}
 
     async def geosearch(self, *args, **kwargs):
         return list(self.geo.keys())
@@ -19,8 +19,6 @@ class FakeRedis:
         return 1 if self.values.get(key) else 0
 
     async def zscore(self, key, member):
-        import time
-
         return self.values.get(f"{key}:{member}", time.time())
 
     async def zrem(self, key, *members):
@@ -31,31 +29,29 @@ class FakeRedis:
         for key in keys:
             self.values.pop(key, None)
 
+    async def zrange(self, key, start, end):
+        return self.values.get(key, [])
+
+    async def hgetall(self, key):
+        return self.values.get(key, {})
+
 
 @pytest.mark.asyncio
 async def test_nearest_excludes_stale_rider():
     client = FakeRedis()
-    import time
-
     client.geo["rider-1"] = True
     client.values["rider:rider-1:alive"] = 1
     client.values["rider:rider-1:lastseen:rider-1"] = time.time() - 61
-
-    candidates = await nearest_rider(client, 77.6, 12.9)
-    assert candidates == []
+    assert await nearest_rider(client, 77.6, 12.9) == []
 
 
 @pytest.mark.asyncio
 async def test_nearest_returns_fresh_rider():
     client = FakeRedis()
-    import time
-
     client.geo["rider-1"] = True
     client.values["rider:rider-1:alive"] = 1
     client.values["rider:rider-1:lastseen:rider-1"] = time.time()
-
-    candidates = await nearest_rider(client, 77.6, 12.9)
-    assert candidates == ["rider-1"]
+    assert await nearest_rider(client, 77.6, 12.9) == ["rider-1"]
 
 
 def test_ewma_speed_update():
@@ -64,39 +60,52 @@ def test_ewma_speed_update():
 
 
 @pytest.mark.asyncio
-async def test_sweeper_marks_stale_rider_offline(test_db, monkeypatch):
+async def test_sweeper_direct(test_db, monkeypatch):
     async with test_db() as session:
         user = User(email="stale@example.com", password_hash="x", role="rider", name="Stale Rider")
         session.add(user)
         await session.flush()
-        rider = Rider(
-            user_id=user.id,
-            capacity=2,
-            active_load=0,
-            status="online",
-            last_seen_at=datetime.now(UTC) - timedelta(seconds=61),
-        )
+        rider = Rider(user_id=user.id, capacity=2, active_load=0, status="online", last_seen_at=datetime.now(UTC) - timedelta(seconds=61))
         session.add(rider)
         await session.commit()
         rider_id = rider.id
 
-    class RedisSweep:
-        async def zrem(self, key, member):
-            return 1
-
-        async def delete(self, key):
-            return 1
-
-    # Sweeper uses app.redis.get_client directly in the implementation; this test validates DB-side status.
+    fake = FakeRedis()
     import app.redis as redis_module
-
-    monkeypatch.setattr(redis_module, "get_client", lambda: RedisSweep())
+    monkeypatch.setattr(redis_module, "get_client", lambda: fake)
 
     count = await sweeper(session_factory=test_db)
-    assert count >= 1
+    assert count == 1
 
     async with test_db() as session:
         from sqlalchemy import select
-
         rider = await session.scalar(select(Rider).where(Rider.id == rider_id))
         assert rider.status == "offline"
+
+
+@pytest.mark.asyncio
+async def test_write_behind_direct(test_db, monkeypatch):
+    async with test_db() as session:
+        user = User(email="dirty@example.com", password_hash="x", role="rider", name="Dirty Rider")
+        session.add(user)
+        await session.flush()
+        rider = Rider(user_id=user.id, capacity=2, active_load=0, status="offline", ewma_speed_kmh=20.0)
+        session.add(rider)
+        await session.commit()
+        rider_id = rider.id
+
+    fake = FakeRedis()
+    fake.values["rider:dirty"] = [rider_id]
+    fake.values[f"rider:{rider_id}:pos"] = {"lat": 12.9, "lng": 77.6, "speed": 30, "ts": time.time()}
+
+    import app.redis as redis_module
+    monkeypatch.setattr(redis_module, "get_client", lambda: fake)
+
+    count = await write_behind_flush(session_factory=test_db)
+    assert count == 1
+
+    async with test_db() as session:
+        from sqlalchemy import select
+        rider = await session.scalar(select(Rider).where(Rider.id == rider_id))
+        assert rider.status == "online"
+        assert rider.last_lat == 12.9
