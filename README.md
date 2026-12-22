@@ -109,8 +109,16 @@ Events: `snapshot`, `location`, `status`, `eta`; heartbeat comment `: ping` ever
 
 Black-box via HTTP. Defaults to 200 orders, 100 riders, 5 restaurants, capacity 2; requires `EVAL_ENABLED=true` on the target.
 
+`--db-url` is optional and defaults to `DATABASE_URL` when set. Supply it (or export `DATABASE_URL`) to enable the read-only DB invariant checks; without either, those checks are skipped.
+
 ```bash
-python scripts/simulate.py --base http://localhost:8000 --orders 200 --riders 100
+# bash/zsh
+python scripts/simulate.py --base http://localhost:8000 --orders 200 --riders 100 --db-url "$DATABASE_URL"
+```
+
+```powershell
+# PowerShell
+python scripts/simulate.py --base http://localhost:8000 --orders 200 --riders 100 --db-url "$env:DATABASE_URL"
 ```
 
 Riders random-walk and ping, restaurants progress orders to READY, customers pay through the signed webhook, riders poll offers and accept after a random 1–25s delay, then pick up and deliver. The script asserts zero double assignments, capacity never exceeded, all orders DELIVERED, `active_load == COUNT(active)` when `--db-url` (or `DATABASE_URL`) is supplied, and p95 READY→offer < 2s, then prints a summary table.
@@ -132,7 +140,7 @@ CI workflow: `.github/workflows/ci.yml` runs Ruff and pytest against SQLite + a 
 
 Target: `https://tomato-live-api-6e68.onrender.com` (Render free instance, Singapore).
 
-```bash
+```powershell
 python scripts/simulate.py --base https://tomato-live-api-6e68.onrender.com --orders 200 --riders 100 --db-url "$env:DATABASE_URL"
 ```
 
