@@ -2,13 +2,20 @@ import os
 import sqlite3
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.models.auth import Rider
 
 
-def _run_alembic_upgrade(db_file, url: str) -> subprocess.CompletedProcess:
+def _run_alembic(database_url: str, target: str = "head") -> subprocess.CompletedProcess:
     env = os.environ.copy()
-    env["DATABASE_URL"] = url
+    env["DATABASE_URL"] = database_url
     return subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        [sys.executable, "-m", "alembic", "upgrade", target],
         env=env,
         capture_output=True,
         text=True,
@@ -18,7 +25,7 @@ def _run_alembic_upgrade(db_file, url: str) -> subprocess.CompletedProcess:
 
 def test_baseline_revision_fresh_sqlite(tmp_path):
     db_file = tmp_path / "fresh.db"
-    result = _run_alembic_upgrade(db_file, f"sqlite+aiosqlite:///{db_file}")
+    result = _run_alembic(f"sqlite+aiosqlite:///{db_file}")
     assert result.returncode == 0, result.stderr
 
     connection = sqlite3.connect(db_file)
@@ -49,7 +56,7 @@ def test_existing_riders_table_is_upgraded(tmp_path):
     connection.commit()
     connection.close()
 
-    result = _run_alembic_upgrade(db_file, f"sqlite+aiosqlite:///{db_file}")
+    result = _run_alembic(f"sqlite+aiosqlite:///{db_file}")
     assert result.returncode == 0, result.stderr
 
     connection = sqlite3.connect(db_file)
@@ -65,6 +72,45 @@ def test_existing_riders_table_is_upgraded(tmp_path):
     connection.close()
 
 
+@pytest.mark.asyncio
+async def test_prod_like_riders_status_upgrades_and_sweeper_query_runs(tmp_path):
+    db_file = tmp_path / "prodlike.db"
+    url = f"sqlite+aiosqlite:///{db_file}"
+    # Produce a 0001 schema, where SQLite stores the enum as VARCHAR.
+    result = _run_alembic(url, "0001_baseline")
+    assert result.returncode == 0, result.stderr
+    connection = sqlite3.connect(db_file)
+    assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
+        "0001_baseline",
+    )
+    old_seen = (datetime.now(UTC) - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S.%f")
+    connection.execute(
+        "INSERT INTO riders "
+        "(id, user_id, capacity, active_load, status, last_seen_at, last_lat, last_lng, ewma_speed_kmh) "
+        "VALUES (?, ?, 1, 1, ?, ?, 12.9, 77.6, 20.0)",
+        ("rider-old", "user-1", "online", old_seen),
+    )
+    connection.commit()
+    connection.close()
+
+    result = _run_alembic(url)
+    assert result.returncode == 0, result.stderr
+
+    engine = create_async_engine(url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            cutoff = datetime.now(UTC) - timedelta(seconds=60)
+            riders = (
+                await session.scalars(
+                    select(Rider).where(Rider.status == "online", Rider.last_seen_at < cutoff)
+                )
+            ).all()
+            assert [rider.id for rider in riders] == ["rider-old"]
+    finally:
+        await engine.dispose()
+
+
 def test_alembic_env_reuses_app_engine_factory():
     source = open("alembic/env.py", encoding="utf-8").read()
     assert "from app.db import dispose_engine, get_engine" in source
@@ -73,13 +119,17 @@ def test_alembic_env_reuses_app_engine_factory():
     assert "create_engine(" not in source
 
 
-def test_stale_riders_schema_strategy_is_check_first():
+def test_missing_columns_helper_compiles_model_types_for_postgres():
     source = open("alembic/versions/0001_baseline.py", encoding="utf-8").read()
-    assert "table_names = sa.inspect(bind).get_table_names()" in source
-    assert 'if "riders" not in table_names:' in source
-    assert (
-        'current = {column["name"] for column in sa.inspect(bind).get_columns("riders")}' in source
-    )
-    assert 'if "active_load" not in current' in source
-    assert 'if "status" not in current' in source
-    assert 'if "last_seen_at" not in current' in source
+    assert "postgresql.dialect()" in source
+    assert "column.type.compile(dialect=dialect)" in source
+    assert "ADD COLUMN" in source
+    assert "information_schema" not in source
+
+
+def test_enum_repair_revision_uses_model_types_and_rider_status_cast():
+    source = open("alembic/versions/0002_fix_enum_and_column_types.py", encoding="utf-8").read()
+    assert "column.type.create(bind, checkfirst=True)" in source
+    assert "USING status::rider_status" in source
+    assert "column.type.compile(dialect=dialect)" in source
+    assert "RIDER_HELPER_COLUMNS" in source
