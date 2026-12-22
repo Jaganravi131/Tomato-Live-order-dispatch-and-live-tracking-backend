@@ -48,20 +48,21 @@ async def _notify_job(session: AsyncSession, channel: str = "dispatch_jobs") -> 
         await session.execute(text("SELECT pg_notify(:channel, '')"), {"channel": channel})
 
 
-async def _claim_job(session: AsyncSession, worker_id: str) -> Job | None:
+async def _claim_job(
+    session: AsyncSession, worker_id: str, job_types: tuple[str, ...] | None = None
+) -> Job | None:
     now = datetime.now(UTC)
     cutoff = now - timedelta(seconds=120)
+    query = select(Job).where(
+        Job.status == "pending",
+        Job.run_at <= now,
+        (Job.locked_at.is_(None)) | (Job.locked_at < cutoff),
+    )
+    if job_types is not None:
+        query = query.where(Job.type.in_(job_types))
     job = (
         await session.scalars(
-            select(Job)
-            .where(
-                Job.status == "pending",
-                Job.run_at <= now,
-                (Job.locked_at.is_(None)) | (Job.locked_at < cutoff),
-            )
-            .with_for_update(skip_locked=True)
-            .order_by(Job.run_at, Job.id)
-            .limit(1)
+            query.with_for_update(skip_locked=True).order_by(Job.run_at, Job.id).limit(1)
         )
     ).first()
     if job is None:
@@ -334,12 +335,14 @@ async def handle_classify(job: Job, session: AsyncSession) -> bool:
     return True
 
 
-async def run_job_once(session_factory=None, worker_id: str | None = None) -> bool:
+async def run_job_once(
+    session_factory=None, worker_id: str | None = None, job_types: tuple[str, ...] | None = None
+) -> bool:
     factory = session_factory or get_session_factory
     session_maker = resolve_session_maker(factory)
     worker_id = worker_id or f"worker-{uuid.uuid4()}"
     async with session_maker() as session:
-        job = await _claim_job(session, worker_id)
+        job = await _claim_job(session, worker_id, job_types)
         if job is None:
             return False
         job_id = job.id
@@ -429,10 +432,14 @@ async def _worker_loop(
     session_factory=None,
     stop_event=None,
     wake_queue: asyncio.Queue | None = None,
+    job_types: tuple[str, ...] | None = None,
+    idle_timeout: float = 0.5,
 ) -> None:
     while stop_event is None or not stop_event.is_set():
         try:
-            ran = await run_job_once(session_factory=session_factory, worker_id=worker_id)
+            ran = await run_job_once(
+                session_factory=session_factory, worker_id=worker_id, job_types=job_types
+            )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -441,11 +448,11 @@ async def _worker_loop(
         if not ran:
             if wake_queue is not None:
                 try:
-                    await asyncio.wait_for(wake_queue.get(), timeout=0.5)
+                    await asyncio.wait_for(wake_queue.get(), timeout=idle_timeout)
                 except TimeoutError:
                     pass
             else:
-                await asyncio.sleep(0.1 if stop_event is None else 0.25)
+                await asyncio.sleep(0.1 if stop_event is None else idle_timeout)
 
 
 async def run_worker_forever(
@@ -455,16 +462,42 @@ async def run_worker_forever(
 ) -> None:
     base_id = f"worker-{uuid.uuid4()}"
     listener_task = None
-    notify_enabled = stop_event is not None and _notify_supported()
-    wake_queue = asyncio.Queue() if notify_enabled else None
-    if notify_enabled:
+    split_queues = stop_event is not None and _notify_supported()
+    wake_queue = asyncio.Queue() if split_queues else None
+    if split_queues:
         listener_task = asyncio.create_task(listen_dispatch_jobs(stop_event, wake_queue))
-    workers = [
-        asyncio.create_task(
-            _worker_loop(f"{base_id}-{index}", session_factory, stop_event, wake_queue)
+    if split_queues:
+        # Keep optional LLM delay classification out of the dispatch pool so a
+        # slow Groq call can never delay READY -> offer dispatch.
+        workers = [
+            asyncio.create_task(
+                _worker_loop(
+                    f"{base_id}-{index}",
+                    session_factory,
+                    stop_event,
+                    wake_queue,
+                    job_types=("dispatch", "offer_timeout"),
+                )
+            )
+            for index in range(concurrency or _worker_concurrency(session_factory))
+        ]
+        workers.append(
+            asyncio.create_task(
+                _worker_loop(
+                    f"{base_id}-classify",
+                    session_factory,
+                    stop_event,
+                    None,
+                    job_types=("classify",),
+                    idle_timeout=1.0,
+                )
+            )
         )
-        for index in range(concurrency or _worker_concurrency(session_factory))
-    ]
+    else:
+        workers = [
+            asyncio.create_task(_worker_loop(f"{base_id}-{index}", session_factory, stop_event))
+            for index in range(concurrency or _worker_concurrency(session_factory))
+        ]
     try:
         await asyncio.gather(*workers)
     finally:

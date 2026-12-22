@@ -9,6 +9,7 @@ from app.models.auth import Restaurant, Rider, User
 from app.models.orders import Assignment, Job, Offer, Order
 from app.services.dispatch import (
     DispatchConflict,
+    _claim_job,
     accept_offer,
     handle_dispatch,
     handle_offer_timeout,
@@ -479,3 +480,28 @@ async def test_d_accept_vs_timeout_has_exactly_one_side_effect(file_db):
         # Only the expired scenario enqueues one replacement dispatch job.
         assert dispatch_jobs == 1
         await _invariants(session)
+
+
+@pytest.mark.asyncio
+async def test_claim_job_filters_by_type(file_db):
+    now = datetime.now(UTC)
+    async with file_db() as session:
+        session.add_all(
+            [
+                Job(type="dispatch", payload={}, run_at=now),
+                Job(type="classify", payload={}, run_at=now),
+            ]
+        )
+        await session.commit()
+
+    async with file_db() as session:
+        classify_job = await _claim_job(session, "worker-classify", ("classify",))
+        assert classify_job is not None
+        assert classify_job.type == "classify"
+        classify_job.status = "done"
+        await session.commit()
+
+    async with file_db() as session:
+        dispatch_job = await _claim_job(session, "worker-dispatch", ("dispatch", "offer_timeout"))
+        assert dispatch_job is not None
+        assert dispatch_job.type == "dispatch"
