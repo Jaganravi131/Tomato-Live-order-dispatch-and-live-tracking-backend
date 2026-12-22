@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -70,18 +71,19 @@ async def create_order(
         )
     )
     if existing:
-        existing_payload = {
+        if candidate_payload != {
             "restaurant_id": existing.restaurant_id,
             "delivery_lat": existing.delivery_lat,
             "delivery_lng": existing.delivery_lng,
             "total": existing.total,
-        }
-        if candidate_payload != existing_payload:
+        }:
             raise _error(
                 409, "IDEMPOTENCY_CONFLICT", "Idempotency key was used with a different payload"
             )
-        replay = OrderResponse.model_validate(existing)
-        return replay
+        return JSONResponse(
+            content=OrderResponse.model_validate(existing).model_dump(mode="json"),
+            headers={"Idempotent-Replayed": "true"},
+        )
 
     order = Order(
         customer_id=customer_id,
@@ -115,7 +117,10 @@ async def create_order(
             raise _error(
                 409, "IDEMPOTENCY_CONFLICT", "Idempotency key was used with a different payload"
             )
-        return OrderResponse.model_validate(existing)
+        return JSONResponse(
+            content=OrderResponse.model_validate(existing).model_dump(mode="json"),
+            headers={"Idempotent-Replayed": "true"},
+        )
 
     await session.refresh(order)
     return OrderResponse.model_validate(order)

@@ -23,6 +23,14 @@ async def transition(
 ) -> Order:
     from_status = order.status
 
+    # ── E27: READY→PICKED_UP requires an assigned rider ──────────────────────
+    if from_status == "READY" and to_status == "PICKED_UP":
+        if not order.assigned_rider_id:
+            raise _error(409, "ORDER_NOT_READY", "Order has no assigned rider; restaurant must assign a rider first")
+    # ── E47: PICKED_UP/DELIVERED only by assigned rider or admin ──────────────
+    if to_status in {"PICKED_UP", "DELIVERED"} and actor.role != "rider" and actor.role != "admin":
+        raise _error(403, "FORBIDDEN", f"{to_status} only available to the assigned rider or admin")
+
     allowed = {
         ("PLACED", "ACCEPTED"),
         ("ACCEPTED", "READY"),
@@ -67,11 +75,25 @@ async def transition(
                     [{"field": "reason", "issue": "required"}],
                 )
 
+    # ── Atomic transition: UPDATE … WHERE id=:id AND status=:from ────────────
+    # Mirrors the accept_offer pattern (dispatch.py §590–597): rowcount 0 ⇒ 409.
+    rows_updated = await session.execute(
+        update(Order)
+        .where(
+            Order.id == order.id,
+            Order.status == from_status,
+        )
+        .values(status=to_status, updated_at=datetime.now(UTC))
+    )
+    if rows_updated.rowcount != 1:
+        raise _error(409, "ILLEGAL_TRANSITION", "Order status changed by concurrent modification")
+
     order.status = to_status
     order.updated_at = datetime.now(UTC)
     if to_status == "CANCELLED":
         order.cancel_reason = reason
 
+    # Write order_event only when the atomic update succeeded (rowcount = 1)
     session.add(
         OrderEvent(
             order_id=order.id,
