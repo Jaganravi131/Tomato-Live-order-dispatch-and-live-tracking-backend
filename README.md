@@ -121,7 +121,7 @@ python scripts/simulate.py --base http://localhost:8000 --orders 200 --riders 10
 python scripts/simulate.py --base http://localhost:8000 --orders 200 --riders 100 --db-url "$env:DATABASE_URL"
 ```
 
-Riders random-walk and ping, restaurants progress orders to READY, customers pay through the signed webhook, riders poll offers and accept after a random 1–25s delay, then pick up and deliver. The script asserts zero double assignments, capacity never exceeded, all orders DELIVERED, `active_load == COUNT(active)` when `--db-url` (or `DATABASE_URL`) is supplied, and p95 READY→offer < 2s, then prints a summary table.
+Riders random-walk and ping, restaurants progress orders to READY, customers pay through the signed webhook, riders poll offers and accept after a random 1–25s delay, then pick up and deliver. The script asserts zero double assignments, capacity never exceeded, all orders DELIVERED, `active_load == COUNT(active)` when `--db-url` (or `DATABASE_URL`) is supplied, and p95 READY→offer < 2s, then prints a summary table. With `--db-url`, p95 READY→offer uses DB timestamps (SPEC §8.1, the authoritative metric); without it, p95 is approximate offer-discovery latency.
 
 ## Test log
 
