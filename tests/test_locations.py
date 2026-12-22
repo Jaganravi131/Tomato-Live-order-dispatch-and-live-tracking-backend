@@ -54,6 +54,29 @@ async def test_nearest_returns_fresh_rider():
     assert await nearest_rider(client, 77.6, 12.9) == ["rider-1"]
 
 
+def test_app_session_factory_resolves_to_async_sessionmaker():
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.db import get_session_factory
+    from app.services.locations import resolve_session_maker
+
+    maker = resolve_session_maker(get_session_factory)
+    assert isinstance(maker, async_sessionmaker)
+
+
+def test_redis_client_uses_url_scheme(monkeypatch):
+    import app.redis as redis_module
+
+    monkeypatch.setattr(
+        redis_module,
+        "get_settings",
+        lambda: type("S", (), {"redis_url": "rediss://default:secret@host:6379"})(),
+    )
+    redis_module._client = None
+    client = redis_module.get_client()
+    assert client.connection_pool.connection_class.__name__ == "SSLConnection"
+
+
 def test_ewma_speed_update():
     assert ewma_speed(20.0, 40.0) == 24.0
     assert ewma_speed(20.0, None) == 20.0
@@ -65,13 +88,21 @@ async def test_sweeper_direct(test_db, monkeypatch):
         user = User(email="stale@example.com", password_hash="x", role="rider", name="Stale Rider")
         session.add(user)
         await session.flush()
-        rider = Rider(user_id=user.id, capacity=2, active_load=0, status="online", last_seen_at=datetime.now(UTC) - timedelta(seconds=61))
+        rider = Rider(
+            user_id=user.id,
+            capacity=2,
+            active_load=0,
+            status="online",
+            last_seen_at=datetime.now(UTC) - timedelta(seconds=61),
+        )
         session.add(rider)
         await session.commit()
         rider_id = rider.id
 
     fake = FakeRedis()
     import app.redis as redis_module
+
+    assert callable(redis_module.get_client)
     monkeypatch.setattr(redis_module, "get_client", lambda: fake)
 
     count = await sweeper(session_factory=test_db)
@@ -79,6 +110,7 @@ async def test_sweeper_direct(test_db, monkeypatch):
 
     async with test_db() as session:
         from sqlalchemy import select
+
         rider = await session.scalar(select(Rider).where(Rider.id == rider_id))
         assert rider.status == "offline"
 
@@ -89,16 +121,24 @@ async def test_write_behind_direct(test_db, monkeypatch):
         user = User(email="dirty@example.com", password_hash="x", role="rider", name="Dirty Rider")
         session.add(user)
         await session.flush()
-        rider = Rider(user_id=user.id, capacity=2, active_load=0, status="offline", ewma_speed_kmh=20.0)
+        rider = Rider(
+            user_id=user.id, capacity=2, active_load=0, status="offline", ewma_speed_kmh=20.0
+        )
         session.add(rider)
         await session.commit()
         rider_id = rider.id
 
     fake = FakeRedis()
     fake.values["rider:dirty"] = [rider_id]
-    fake.values[f"rider:{rider_id}:pos"] = {"lat": 12.9, "lng": 77.6, "speed": 30, "ts": time.time()}
+    fake.values[f"rider:{rider_id}:pos"] = {
+        "lat": 12.9,
+        "lng": 77.6,
+        "speed": 30,
+        "ts": time.time(),
+    }
 
     import app.redis as redis_module
+
     monkeypatch.setattr(redis_module, "get_client", lambda: fake)
 
     count = await write_behind_flush(session_factory=test_db)
@@ -106,6 +146,7 @@ async def test_write_behind_direct(test_db, monkeypatch):
 
     async with test_db() as session:
         from sqlalchemy import select
+
         rider = await session.scalar(select(Rider).where(Rider.id == rider_id))
         assert rider.status == "online"
         assert rider.last_lat == 12.9

@@ -5,11 +5,22 @@ from datetime import UTC, datetime, timedelta
 
 from redis.asyncio import Redis
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.db import get_session_factory
 from app.models.auth import Rider
 
 logger = logging.getLogger("tomato.locations")
+
+
+def resolve_session_maker(source) -> async_sessionmaker:
+    if isinstance(source, async_sessionmaker):
+        return source
+    resolved = source()
+    if not isinstance(resolved, async_sessionmaker):
+        raise TypeError("session factory must return async_sessionmaker")
+    return resolved
+
 
 PING_LUA = """
 redis.call('GEOADD', KEYS[1], ARGV[1], ARGV[2], ARGV[3])
@@ -30,7 +41,14 @@ def ewma_speed(previous: float | None, speed: float | None, alpha: float = 0.2) 
     return max(8.0, min(40.0, (alpha * sample) + ((1.0 - alpha) * base)))
 
 
-async def ingest_location(client: Redis, rider_id: str, lat: float, lng: float, speed: float | None = None, heading: float | None = None) -> float:
+async def ingest_location(
+    client: Redis,
+    rider_id: str,
+    lat: float,
+    lng: float,
+    speed: float | None = None,
+    heading: float | None = None,
+) -> float:
     now = time.time()
     script = client.register_script(PING_LUA)
     await script(
@@ -41,15 +59,32 @@ async def ingest_location(client: Redis, rider_id: str, lat: float, lng: float, 
             f"rider:{rider_id}:alive",
             f"rider:{rider_id}:pings",
         ],
-        args=[lng, lat, rider_id, now, speed if speed is not None else 0, heading if heading is not None else 0],
+        args=[
+            lng,
+            lat,
+            rider_id,
+            now,
+            speed if speed is not None else 0,
+            heading if heading is not None else 0,
+        ],
     )
     return now
 
 
-async def nearest_rider(client: Redis, lng: float, lat: float, radii=(3, 6, 10), exclude=(), capacity_limit=None):
+async def nearest_rider(
+    client: Redis, lng: float, lat: float, radii=(3, 6, 10), exclude=(), capacity_limit=None
+):
     now = time.time()
     for radius in radii:
-        member_ids = await client.geosearch("riders:geo", longitude=lng, latitude=lat, radius=radius, unit="km", sort="ASC", count=60)
+        member_ids = await client.geosearch(
+            "riders:geo",
+            longitude=lng,
+            latitude=lat,
+            radius=radius,
+            unit="km",
+            sort="ASC",
+            count=60,
+        )
         candidates = []
         for member_id in member_ids:
             if member_id in exclude:
@@ -75,7 +110,8 @@ async def write_behind_flush(session_factory=None) -> int:
 
     rows = []
     factory = session_factory or get_session_factory
-    async with factory() as session:
+    session_maker = resolve_session_maker(factory)
+    async with session_maker() as session:
         for rider_id in rider_ids:
             pos = await redis.hgetall(f"rider:{rider_id}:pos")
             if not pos:
@@ -83,9 +119,20 @@ async def write_behind_flush(session_factory=None) -> int:
             rider = await session.scalar(select(Rider).where(Rider.id == rider_id))
             if rider is None:
                 continue
-            speed = ewma_speed(rider.ewma_speed_kmh, float(pos.get("speed", 0)) if float(pos.get("speed", 0)) > 0 else None)
+            speed = ewma_speed(
+                rider.ewma_speed_kmh,
+                float(pos.get("speed", 0)) if float(pos.get("speed", 0)) > 0 else None,
+            )
             ts = float(pos.get("ts", time.time()))
-            rows.append((rider_id, float(pos["lat"]), float(pos["lng"]), datetime.fromtimestamp(ts, UTC), speed))
+            rows.append(
+                (
+                    rider_id,
+                    float(pos["lat"]),
+                    float(pos["lng"]),
+                    datetime.fromtimestamp(ts, UTC),
+                    speed,
+                )
+            )
 
         if rows:
             for rider_id, lat, lng, seen_at, ewma in rows:
@@ -106,8 +153,13 @@ async def write_behind_flush(session_factory=None) -> int:
 async def sweeper(session_factory=None) -> int:
     cutoff = datetime.now(UTC) - timedelta(seconds=60)
     factory = session_factory or get_session_factory
-    async with factory() as session:
-        riders = (await session.scalars(select(Rider).where(Rider.status == "online", Rider.last_seen_at < cutoff))).all()
+    session_maker = resolve_session_maker(factory)
+    async with session_maker() as session:
+        riders = (
+            await session.scalars(
+                select(Rider).where(Rider.status == "online", Rider.last_seen_at < cutoff)
+            )
+        ).all()
         if not riders:
             return 0
 

@@ -25,14 +25,7 @@ def get_client() -> Redis:
             "on" if tls_enabled else "off",
             parsed.username or "default",
         )
-        _client = Redis.from_url(
-            redis_url,
-            decode_responses=True,
-            ssl=tls_enabled,
-            protocol=2,
-            lib_name=None,
-            lib_version=None,
-        )
+        _client = Redis.from_url(redis_url, decode_responses=True)
     return _client
 
 
