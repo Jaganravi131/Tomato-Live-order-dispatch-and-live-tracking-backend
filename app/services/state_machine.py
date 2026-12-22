@@ -102,32 +102,32 @@ async def transition(
             await session.execute(text("SELECT pg_notify('dispatch_jobs', '')"))
 
     if from_status == "PICKED_UP" and to_status == "DELIVERED":
+        from app.models.auth import Rider
         from app.models.orders import Assignment
 
-        active_assignment = await session.scalar(
-            select(Assignment).where(
-                Assignment.order_id == order.id,
-                Assignment.status == "active",
-            )
-        )
-        if active_assignment:
-            from app.models.auth import Rider
-
-            rider = await session.scalar(
-                select(Rider).where(Rider.id == active_assignment.rider_id)
-            )
-            if rider:
-                await session.execute(
-                    update(Rider)
-                    .where(Rider.id == rider.id, Rider.active_load > 0)
-                    .values(active_load=Rider.active_load - 1)
+        row = (
+            await session.execute(
+                select(Assignment, Rider)
+                .join(Rider, Rider.id == Assignment.rider_id)
+                .where(
+                    Assignment.order_id == order.id,
+                    Assignment.status == "active",
                 )
-                try:
-                    redis_module = __import__("app.redis", fromlist=["get_client"])
-                    redis = redis_module.get_client()
-                    await redis.execute_command("DECR", f"rider:{rider.id}:load")
-                except Exception:
-                    pass
+            )
+        ).first()
+        if row:
+            active_assignment, rider = row
+            await session.execute(
+                update(Rider)
+                .where(Rider.id == rider.id, Rider.active_load > 0)
+                .values(active_load=Rider.active_load - 1)
+            )
+            try:
+                redis_module = __import__("app.redis", fromlist=["get_client"])
+                redis = redis_module.get_client()
+                await redis.execute_command("DECR", f"rider:{rider.id}:load")
+            except Exception:
+                pass
             active_assignment.status = "completed"
         session.add(Job(type="classify", payload={"order_id": order.id}, run_at=datetime.now(UTC)))
 

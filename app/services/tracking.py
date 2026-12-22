@@ -87,18 +87,21 @@ def eta_payload(
 async def build_tracking_snapshot(session, order) -> dict:
     from app.models.auth import Restaurant, Rider
 
-    restaurant = await session.scalar(
-        select(Restaurant).where(Restaurant.id == order.restaurant_id)
-    )
-    rider = None
+    row = (
+        await session.execute(
+            select(Restaurant, Rider)
+            .outerjoin(Rider, Rider.id == order.assigned_rider_id)
+            .where(Restaurant.id == order.restaurant_id)
+        )
+    ).first()
+    restaurant = row[0] if row else None
+    rider = row[1] if row and order.assigned_rider_id else None
     rider_position = None
     rider_speed = 20.0
-    if order.assigned_rider_id:
-        rider = await session.scalar(select(Rider).where(Rider.id == order.assigned_rider_id))
-        if rider:
-            rider_speed = rider.ewma_speed_kmh or 20.0
-            if rider.last_lat is not None and rider.last_lng is not None:
-                rider_position = (float(rider.last_lat), float(rider.last_lng))
+    if rider:
+        rider_speed = rider.ewma_speed_kmh or 20.0
+        if rider.last_lat is not None and rider.last_lng is not None:
+            rider_position = (float(rider.last_lat), float(rider.last_lng))
 
     eta = eta_payload(
         status=order.status,
@@ -150,39 +153,56 @@ async def publish_rider_ping(
     from app.models.auth import Restaurant, Rider
     from app.models.orders import Assignment, Order
 
-    rider = await session.scalar(select(Rider).where(Rider.id == rider_id))
-    if rider is None:
-        return
-
-    assignments = (
-        await session.scalars(
-            select(Assignment).where(Assignment.rider_id == rider_id, Assignment.status == "active")
+    rows = (
+        await session.execute(
+            select(
+                Order.id,
+                Order.status,
+                Order.delivery_lat,
+                Order.delivery_lng,
+                Order.created_at,
+                Rider.ewma_speed_kmh,
+                Restaurant.lat,
+                Restaurant.lng,
+                Restaurant.prep_minutes,
+            )
+            .select_from(Assignment)
+            .join(Order, Order.id == Assignment.order_id)
+            .join(Rider, Rider.id == Assignment.rider_id)
+            .outerjoin(Restaurant, Restaurant.id == Order.restaurant_id)
+            .where(Assignment.rider_id == rider_id, Assignment.status == "active")
         )
     ).all()
+    if not rows:
+        return
 
     at = datetime.now(UTC).isoformat()
-    for assignment in assignments:
-        order = await session.scalar(select(Order).where(Order.id == assignment.order_id))
-        if order is None:
-            continue
-        restaurant = await session.scalar(
-            select(Restaurant).where(Restaurant.id == order.restaurant_id)
-        )
+    for (
+        order_id,
+        order_status,
+        delivery_lat,
+        delivery_lng,
+        created_at,
+        ewma_speed,
+        rest_lat,
+        rest_lng,
+        prep_minutes,
+    ) in rows:
         eta = eta_payload(
-            status=order.status,
+            status=order_status,
             rider_position=(lat, lng),
-            rider_ewma_speed=rider.ewma_speed_kmh,
-            restaurant=(float(restaurant.lat), float(restaurant.lng)) if restaurant else None,
-            delivery=(float(order.delivery_lat), float(order.delivery_lng)),
-            created_at=order.created_at,
-            prep_minutes=int(getattr(restaurant, "prep_minutes", 10) or 10) if restaurant else 10,
+            rider_ewma_speed=ewma_speed,
+            restaurant=(float(rest_lat), float(rest_lng)) if rest_lat is not None else None,
+            delivery=(float(delivery_lat), float(delivery_lng)),
+            created_at=created_at,
+            prep_minutes=int(prep_minutes or 10),
         )
         await publish_tracking_event(
-            order.id,
+            order_id,
             "location",
             {"rider_id": rider_id, "lat": lat, "lng": lng, "speed_kmh": speed or 0.0, "at": at},
         )
-        await publish_tracking_event(order.id, "eta", eta)
+        await publish_tracking_event(order_id, "eta", eta)
 
 
 async def publish_status_and_eta(session, order, actor_role: str) -> None:

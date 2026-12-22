@@ -3,12 +3,8 @@ from dataclasses import dataclass
 import jwt
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import decode_jwt
-from app.db import get_db
-from app.models.auth import User
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -29,7 +25,6 @@ def _unauthorized(
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
-    session: AsyncSession = Depends(get_db),
 ) -> CurrentUser:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise _unauthorized()
@@ -48,10 +43,9 @@ async def get_current_user(
     if not isinstance(name, str):
         name = ""
 
-    user = await session.scalar(select(User).where(User.id == user_id))
-    if user is None or user.role != role:
-        raise _unauthorized()
-    return CurrentUser(user_id=user.id, role=user.role, name=user.name, claims=claims)
+    # Stateless JWT auth: signature/expiry/role are verified above. Skipping a
+    # per-request DB user lookup keeps the free-tier worker responsive under load.
+    return CurrentUser(user_id=user_id, role=role, name=name, claims=claims)
 
 
 def require_role(*allowed_roles: str):

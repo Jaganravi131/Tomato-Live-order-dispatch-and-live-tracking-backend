@@ -48,54 +48,64 @@ async def _notify_job(session: AsyncSession, channel: str = "dispatch_jobs") -> 
         await session.execute(text("SELECT pg_notify(:channel, '')"), {"channel": channel})
 
 
+async def _claim_job(session: AsyncSession, worker_id: str) -> Job | None:
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(seconds=120)
+    job = (
+        await session.scalars(
+            select(Job)
+            .where(
+                Job.status == "pending",
+                Job.run_at <= now,
+                (Job.locked_at.is_(None)) | (Job.locked_at < cutoff),
+            )
+            .with_for_update(skip_locked=True)
+            .order_by(Job.run_at, Job.id)
+            .limit(1)
+        )
+    ).first()
+    if job is None:
+        return None
+    job.locked_at = now
+    job.locked_by = worker_id
+    await session.commit()
+    return job
+
+
 async def claim_one_job(session_maker, worker_id: str) -> Job | None:
     async with session_maker() as session:
-        cutoff = datetime.now(UTC) - timedelta(seconds=120)
-        job = (
-            await session.scalars(
-                select(Job)
-                .where(
-                    Job.status == "pending",
-                    Job.run_at <= datetime.now(UTC),
-                    (Job.locked_at.is_(None)) | (Job.locked_at < cutoff),
-                )
-                .with_for_update(skip_locked=True)
-                .order_by(Job.run_at, Job.id)
-                .limit(1)
-            )
-        ).first()
-        if job is None:
-            return None
-        job.locked_at = datetime.now(UTC)
-        job.locked_by = worker_id
-        await session.commit()
-        await session.refresh(job)
-        return job
+        return await _claim_job(session, worker_id)
 
 
 async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
     payload = job.payload or {}
     payload.setdefault("first_attempt_at", datetime.now(UTC).isoformat())
     order_id = str(payload["order_id"])
-    order = await session.scalar(select(Order).where(Order.id == order_id))
-    if order is None or order.status != "READY" or order.assigned_rider_id is not None:
-        job.status = "done"
-        await session.commit()
-        return True
-
-    existing = await session.scalar(
-        select(Offer).where(Offer.order_id == order_id, Offer.status == "pending")
+    pending_offer_exists = (
+        select(Offer.id).where(Offer.order_id == Order.id, Offer.status == "pending").exists()
     )
-    if existing:
+    row = (
+        await session.execute(
+            select(Order, Restaurant, pending_offer_exists.label("has_pending_offer"))
+            .outerjoin(Restaurant, Restaurant.id == Order.restaurant_id)
+            .where(Order.id == order_id)
+        )
+    ).first()
+    if (
+        row is None
+        or row[0] is None
+        or row[0].status != "READY"
+        or row[0].assigned_rider_id is not None
+        or bool(row[2])
+    ):
         job.status = "done"
         await session.commit()
         return True
+    order = row[0]
+    restaurant = row[1]
 
     exclude = [str(rider_id) for rider_id in payload.get("exclude", [])]
     radius_idx = int(payload.get("radius_idx", 0))
-    restaurant = await session.scalar(
-        select(Restaurant).where(Restaurant.id == order.restaurant_id)
-    )
 
     candidates: list[str] = []
     if restaurant:
@@ -131,8 +141,7 @@ async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
         ).all()
         candidates = [rider.id for rider in db_riders]
 
-    # Filter DB capacity and Redis load mirror in bulk. DB is authoritative.
-    viable: list[str] = []
+    # Filter DB capacity and pending offers in one query. DB is authoritative.
     try:
         from app.redis import get_client
 
@@ -140,52 +149,55 @@ async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
     except Exception:
         redis = None
 
+    chosen: str | None = None
     if candidates:
-        riders = (await session.scalars(select(Rider).where(Rider.id.in_(candidates)))).all()
-        riders_by_id = {str(rider.id): rider for rider in riders}
-        pending_rows = (
+        pending_count = (
+            select(func.count(Offer.id))
+            .where(Offer.rider_id == Rider.id, Offer.status == "pending")
+            .correlate(Rider)
+            .scalar_subquery()
+        )
+        rider_rows = (
             await session.execute(
-                select(Offer.rider_id, func.count(Offer.id))
-                .where(Offer.rider_id.in_(candidates), Offer.status == "pending")
-                .group_by(Offer.rider_id)
+                select(
+                    Rider.id,
+                    Rider.capacity,
+                    Rider.active_load,
+                    pending_count.label("pending"),
+                ).where(Rider.id.in_(candidates))
             )
         ).all()
-        pending_by_rider = {str(rider_id): int(count) for rider_id, count in pending_rows}
-
-        mirrors: dict[str, str | None] = {}
-        if redis is not None and len(candidates) > 1:
-            try:
-                pipeline = redis.pipeline(transaction=False)
-                for rider_id in candidates:
-                    pipeline.get(f"rider:{rider_id}:load")
-                values = await pipeline.execute()
-                mirrors = dict(zip(candidates, values, strict=False))
-            except Exception:
-                mirrors = {}
-
+        by_id = {
+            str(rider_id): (int(capacity), int(active_load), int(pending or 0))
+            for rider_id, capacity, active_load, pending in rider_rows
+        }
+        pre_viable: list[tuple[str, int]] = []
         for rider_id in candidates:
             if rider_id in exclude:
                 continue
-            rider = riders_by_id.get(str(rider_id))
-            if rider is None or rider.active_load >= rider.capacity:
+            data = by_id.get(str(rider_id))
+            if data is None:
                 continue
-            pending = pending_by_rider.get(str(rider_id), 0)
-            if rider.active_load + pending >= rider.capacity:
+            capacity, active_load, pending = data
+            if active_load >= capacity:
                 continue
+            if active_load + pending >= capacity:
+                continue
+            pre_viable.append((rider_id, capacity))
+
+        for rider_id, capacity in pre_viable:
             if redis is not None:
                 try:
-                    if rider_id in mirrors:
-                        mirror = mirrors[rider_id]
-                    else:
-                        mirror = await redis.get(f"rider:{rider_id}:load")
-                    if mirror is not None and int(mirror) >= rider.capacity:
+                    mirror = await redis.get(f"rider:{rider_id}:load")
+                    if mirror is not None and int(mirror) >= capacity:
                         continue
                 except Exception:
                     pass
-            viable.append(rider_id)
+            chosen = rider_id
+            break
 
-    if viable:
-        rider_id = viable[0]
+    if chosen is not None:
+        rider_id = chosen
         expires_at = datetime.now(UTC) + timedelta(seconds=get_settings().offer_ttl_seconds)
         offer = Offer(order_id=order.id, rider_id=rider_id, status="pending", expires_at=expires_at)
         session.add(offer)
@@ -326,29 +338,26 @@ async def run_job_once(session_factory=None, worker_id: str | None = None) -> bo
     factory = session_factory or get_session_factory
     session_maker = resolve_session_maker(factory)
     worker_id = worker_id or f"worker-{uuid.uuid4()}"
-    job = await claim_one_job(session_maker, worker_id)
-    if job is None:
-        return False
-
     async with session_maker() as session:
-        current = await session.scalar(select(Job).where(Job.id == job.id))
-        if current is None:
+        job = await _claim_job(session, worker_id)
+        if job is None:
             return False
+        job_id = job.id
         try:
-            if current.type == "dispatch":
-                return await handle_dispatch(current, session)
-            if current.type == "offer_timeout":
-                return await handle_offer_timeout(current, session)
-            if current.type == "classify":
-                return await handle_classify(current, session)
-            current.status = "done"
+            if job.type == "dispatch":
+                return await handle_dispatch(job, session)
+            if job.type == "offer_timeout":
+                return await handle_offer_timeout(job, session)
+            if job.type == "classify":
+                return await handle_classify(job, session)
+            job.status = "done"
             await session.commit()
             return True
         except Exception:
             await session.rollback()
             try:
                 async with session_maker() as failure_session:
-                    failed = await failure_session.scalar(select(Job).where(Job.id == job.id))
+                    failed = await failure_session.scalar(select(Job).where(Job.id == job_id))
                     if failed:
                         failed.status = "failed"
                         failed.last_error = "handler exception"
@@ -359,7 +368,9 @@ async def run_job_once(session_factory=None, worker_id: str | None = None) -> bo
             return False
 
 
-async def listen_dispatch_jobs(stop_event: asyncio.Event) -> None:
+async def listen_dispatch_jobs(
+    stop_event: asyncio.Event, wake_queue: asyncio.Queue | None = None
+) -> None:
     if get_settings().database_url and get_settings().database_url.startswith(
         ("sqlite", "postgresql+asyncpg", "postgresql://")
     ):
@@ -378,6 +389,11 @@ async def listen_dispatch_jobs(stop_event: asyncio.Event) -> None:
 
         def on_notify(_connection, _pid, _channel, _payload) -> None:
             event.set()
+            if wake_queue is not None:
+                try:
+                    wake_queue.put_nowait(None)
+                except Exception:
+                    pass
 
         raw_connection.add_listener("dispatch_jobs", on_notify)
         while not stop_event.is_set():
@@ -389,7 +405,7 @@ async def listen_dispatch_jobs(stop_event: asyncio.Event) -> None:
         raw_connection.remove_listener("dispatch_jobs", on_notify)
 
 
-DEFAULT_WORKER_CONCURRENCY = 8
+DEFAULT_WORKER_CONCURRENCY = 4
 
 
 def _worker_concurrency(session_factory=None) -> int:
@@ -403,7 +419,17 @@ def _worker_concurrency(session_factory=None) -> int:
     return DEFAULT_WORKER_CONCURRENCY
 
 
-async def _worker_loop(worker_id: str, session_factory=None, stop_event=None) -> None:
+def _notify_supported() -> bool:
+    url = get_settings().database_url or ""
+    return url.startswith(("postgresql+asyncpg", "postgresql://"))
+
+
+async def _worker_loop(
+    worker_id: str,
+    session_factory=None,
+    stop_event=None,
+    wake_queue: asyncio.Queue | None = None,
+) -> None:
     while stop_event is None or not stop_event.is_set():
         try:
             ran = await run_job_once(session_factory=session_factory, worker_id=worker_id)
@@ -413,7 +439,13 @@ async def _worker_loop(worker_id: str, session_factory=None, stop_event=None) ->
             logger.exception("worker loop failed")
             ran = False
         if not ran:
-            await asyncio.sleep(0.5 if stop_event is None else 0.25)
+            if wake_queue is not None:
+                try:
+                    await asyncio.wait_for(wake_queue.get(), timeout=0.5)
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(0.1 if stop_event is None else 0.25)
 
 
 async def run_worker_forever(
@@ -423,12 +455,16 @@ async def run_worker_forever(
 ) -> None:
     base_id = f"worker-{uuid.uuid4()}"
     listener_task = None
+    notify_enabled = stop_event is not None and _notify_supported()
+    wake_queue = asyncio.Queue() if notify_enabled else None
+    if notify_enabled:
+        listener_task = asyncio.create_task(listen_dispatch_jobs(stop_event, wake_queue))
     workers = [
-        asyncio.create_task(_worker_loop(f"{base_id}-{index}", session_factory, stop_event))
+        asyncio.create_task(
+            _worker_loop(f"{base_id}-{index}", session_factory, stop_event, wake_queue)
+        )
         for index in range(concurrency or _worker_concurrency(session_factory))
     ]
-    if stop_event is not None:
-        listener_task = asyncio.create_task(listen_dispatch_jobs(stop_event))
     try:
         await asyncio.gather(*workers)
     finally:

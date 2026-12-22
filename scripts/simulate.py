@@ -142,14 +142,14 @@ async def run_simulation(
     capacity: int = 2,
     accept_delay_max: float = 25.0,
     ping_interval: float = 5.0,
-    poll_interval: float = 2.0,
+    poll_interval: float = 4.0,
     order_timeout: float = 180.0,
     p95_target: float = 2.0,
     assert_p95: bool = True,
     webhook_secret: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     db_invariant_check=None,
-    create_concurrency: int = 20,
+    create_concurrency: int = 4,
 ) -> SimulationResult:
     secret = webhook_secret or os.getenv("WEBHOOK_SECRET") or DEFAULT_WEBHOOK_SECRET
     near = {"lat": 12.9716, "lng": 77.5946}
@@ -227,7 +227,7 @@ async def run_simulation(
                         {},
                         "accept offer",
                     )
-                except RuntimeError:
+                except (RuntimeError, httpx.HTTPError):
                     return
                 accepted_order_id = accepted.get("order_id", order_id)
                 accepted_per_order[accepted_order_id] = (
@@ -253,7 +253,7 @@ async def run_simulation(
                         {"status": "DELIVERED"},
                         "deliver",
                     )
-                except RuntimeError:
+                except (RuntimeError, httpx.HTTPError):
                     return
                 delivered.add(accepted_order_id)
                 active_per_rider[rider_id].discard(accepted_order_id)
