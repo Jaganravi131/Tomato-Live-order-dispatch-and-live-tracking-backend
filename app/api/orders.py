@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import CurrentUser, require_role
 from app.db import get_db
-from app.models.auth import Restaurant
+from app.models.auth import Restaurant, Rider, User
 from app.models.orders import Order
 from app.schemas.orders import CreateOrderRequest, OrderResponse, StatusRequest
 from app.services.state_machine import transition
@@ -103,6 +103,55 @@ async def create_order(
 
     await session.refresh(order)
     return OrderResponse.model_validate(order)
+
+
+@router.get("/orders/{order_id}", response_model=OrderResponse)
+async def get_order(
+    order_id: str,
+    user: CurrentUser = Depends(require_role("customer", "restaurant", "rider", "admin")),
+    session: AsyncSession = Depends(get_db),
+):
+    order = await session.scalar(select(Order).where(Order.id == order_id))
+    if order is None:
+        raise _error(404, "NOT_FOUND", "Order not found")
+
+    allowed = user.role == "admin"
+    if user.role == "customer":
+        allowed = str(order.customer_id) == str(user.user_id)
+    elif user.role == "restaurant":
+        restaurant = await session.scalar(
+            select(Restaurant).where(Restaurant.id == order.restaurant_id)
+        )
+        allowed = restaurant is not None and str(restaurant.user_id) == str(user.user_id)
+    elif user.role == "rider":
+        allowed = str(order.assigned_rider_id or "") == str(user.claims.get("rid") or "")
+
+    if not allowed:
+        raise _error(404, "NOT_FOUND", "Order not found")
+
+    rider_summary = None
+    eta_seconds = None
+    if order.assigned_rider_id:
+        rider = await session.scalar(select(Rider).where(Rider.id == order.assigned_rider_id))
+        if rider:
+            user_record = await session.scalar(select(User).where(User.id == rider.user_id))
+            rider_summary = {"id": rider.id, "name": user_record.name if user_record else None}
+            if order.status in {"READY", "PICKED_UP"}:
+                eta_seconds = 900 if order.status == "READY" else 300
+
+    data = {
+        "id": order.id,
+        "status": order.status,
+        "total": order.total,
+        "restaurant_id": order.restaurant_id,
+        "payment_status": order.payment_status,
+        "created_at": order.created_at,
+        "assigned_rider_id": order.assigned_rider_id,
+        "rider": rider_summary,
+        "eta_seconds": eta_seconds,
+        "delay_reason": order.delay_reason,
+    }
+    return OrderResponse.model_validate(data)
 
 
 @router.post("/orders/{order_id}/status", response_model=OrderResponse)

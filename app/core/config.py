@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     offer_ttl_seconds: int = 30
     rider_offline_seconds: int = 60
     ping_interval_seconds: int = 5
+    offer_ttl_seconds: int = 30
     admin_email: str | None = None
     admin_password: str | None = None
     port: int = 8000

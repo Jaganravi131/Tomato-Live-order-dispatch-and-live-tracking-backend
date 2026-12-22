@@ -19,6 +19,11 @@ class StatusRequest(BaseModel):
     reason: str | None = None
 
 
+class RiderSummary(BaseModel):
+    id: str
+    name: str | None = None
+
+
 class OrderResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -28,3 +33,7 @@ class OrderResponse(BaseModel):
     restaurant_id: str
     payment_status: str
     created_at: datetime
+    assigned_rider_id: str | None = None
+    rider: RiderSummary | None = None
+    eta_seconds: int | None = None
+    delay_reason: str | None = None

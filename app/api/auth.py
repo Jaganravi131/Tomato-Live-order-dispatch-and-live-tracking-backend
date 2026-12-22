@@ -59,8 +59,18 @@ async def register(
         )
 
     await session.refresh(user)
+    rid = None
+    rest_id = None
+    if user.role == "rider":
+        rider = await session.scalar(select(Rider).where(Rider.user_id == user.id))
+        rid = rider.id if rider else None
+    elif user.role == "restaurant":
+        restaurant = await session.scalar(select(Restaurant).where(Restaurant.user_id == user.id))
+        rest_id = restaurant.id if restaurant else None
     return AuthResponse(
-        access_token=encode_jwt(user_id=user.id, role=user.role, name=user.name),
+        access_token=encode_jwt(
+            user_id=user.id, role=user.role, name=user.name, rid=rid, rest_id=rest_id
+        ),
         role=user.role,
         id=user.id,
     )
@@ -73,8 +83,18 @@ async def login(payload: LoginRequest, session: AsyncSession = Depends(get_db)) 
     if user is None or not verify_password(payload.password, user.password_hash):
         raise _http_error(401, "UNAUTHORIZED", "Invalid email or password")
 
+    rid = None
+    rest_id = None
+    if user.role == "rider":
+        rider = await session.scalar(select(Rider).where(Rider.user_id == user.id))
+        rid = rider.id if rider else None
+    elif user.role == "restaurant":
+        restaurant = await session.scalar(select(Restaurant).where(Restaurant.user_id == user.id))
+        rest_id = restaurant.id if restaurant else None
     return AuthResponse(
-        access_token=encode_jwt(user_id=user.id, role=user.role, name=user.name),
+        access_token=encode_jwt(
+            user_id=user.id, role=user.role, name=user.name, rid=rid, rest_id=rest_id
+        ),
         role=user.role,
         id=user.id,
     )

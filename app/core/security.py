@@ -15,7 +15,15 @@ def verify_password(password: str, password_hash: str) -> bool:
     return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
 
 
-def encode_jwt(*, user_id: str, role: str, name: str, ttl_hours: int | None = None) -> str:
+def encode_jwt(
+    *,
+    user_id: str,
+    role: str,
+    name: str,
+    ttl_hours: int | None = None,
+    rid: str | None = None,
+    rest_id: str | None = None,
+) -> str:
     settings = get_settings()
     if not settings.jwt_secret:
         raise RuntimeError("JWT_SECRET is not configured")
@@ -28,6 +36,10 @@ def encode_jwt(*, user_id: str, role: str, name: str, ttl_hours: int | None = No
         "iat": now,
         "exp": now + timedelta(hours=ttl),
     }
+    if rid is not None:
+        payload["rid"] = rid
+    if rest_id is not None:
+        payload["rest_id"] = rest_id
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
 
 

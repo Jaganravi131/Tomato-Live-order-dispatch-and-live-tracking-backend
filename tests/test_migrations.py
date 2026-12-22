@@ -127,6 +127,14 @@ def test_missing_columns_helper_compiles_model_types_for_postgres():
     assert "information_schema" not in source
 
 
+def test_dispatch_revision_adds_assignments_and_offers():
+    source = open("alembic/versions/0003_dispatch_assignments_offers.py", encoding="utf-8").read()
+    assert "CREATE UNIQUE INDEX uq_assignment_active_order" in source
+    assert "CREATE UNIQUE INDEX uq_offer_pending_order" in source
+    assert '"assignments"' in source
+    assert '"offers"' in source
+
+
 def test_enum_repair_revision_uses_model_types_and_rider_status_cast():
     source = open("alembic/versions/0002_fix_enum_and_column_types.py", encoding="utf-8").read()
     assert "column.type.create(bind, checkfirst=True)" in source
