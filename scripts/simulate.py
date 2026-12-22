@@ -460,7 +460,7 @@ def print_summary(result: SimulationResult) -> None:
             result.p95_ok,
             f"{result.p95_ready_to_offer}s < {result.p95_target}s"
             if result.p95_enforced
-            else f"{result.p95_ready_to_offer}s (not enforced)",
+            else "p95 approximate (discovery-based, no --db-url) — not asserted",
         ),
     ]
     if db:
@@ -586,6 +586,7 @@ async def main() -> None:
         p95_target=args.p95_target,
         webhook_secret=args.webhook_secret,
         db_invariant_check=check,
+        assert_p95=bool(args.db_url),
     )
     print_summary(result)
 

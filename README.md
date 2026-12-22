@@ -111,15 +111,19 @@ Black-box via HTTP. Defaults to 200 orders, 100 riders, 5 restaurants, capacity 
 
 `--db-url` is optional and defaults to `DATABASE_URL` when set. Supply it (or export `DATABASE_URL`) to enable the read-only DB invariant checks; without either, those checks are skipped.
 
-```bash
-# bash/zsh
-python scripts/simulate.py --base http://localhost:8000 --orders 200 --riders 100 --db-url "$DATABASE_URL"
-```
+### Two run modes
+
+**Local full suite (recommended for evaluators):** run against `http://localhost:8000` with your own `.env.local` `DATABASE_URL`:
 
 ```powershell
 # PowerShell
-python scripts/simulate.py --base http://localhost:8000 --orders 200 --riders 100 --db-url "$env:DATABASE_URL"
+$db=((Get-Content .env.local | Where-Object {$_ -like 'DATABASE_URL=*'}) -replace 'DATABASE_URL=','' -replace '"','');
+python scripts/simulate.py --base http://localhost:8000 --orders 200 --riders 100 --db-url $db
 ```
+
+(all assertions including p95 are enforced here, because `--db-url` gives DB timestamps via SPEC §8.1)
+
+**Live deployment:** use the wake command above + `/docs` and the documented endpoints. DB-invariant and p95 checks require `--db-url` to be the SAME database the target API uses, so they only apply when testing your own deployment.
 
 Riders random-walk and ping, restaurants progress orders to READY, customers pay through the signed webhook, riders poll offers and accept after a random 1–25s delay, then pick up and deliver. The script asserts zero double assignments, capacity never exceeded, all orders DELIVERED, `active_load == COUNT(active)` when `--db-url` (or `DATABASE_URL`) is supplied, and p95 READY→offer < 2s, then prints a summary table. With `--db-url`, p95 READY→offer uses DB timestamps (SPEC §8.1, the authoritative metric); without it, p95 is approximate offer-discovery latency.
 
@@ -182,5 +186,17 @@ Render web service (one deployable):
 - Health check path: `/health`
 - Set all required env vars from the table above; keep `EVAL_ENABLED=true` for the evaluation window and `WEBHOOK_SECRET=whsec_aiopen_r2_test`.
 - Free-tier keep-alive: point an external cron (for example cron-job.org) at `/health` every 10 minutes until 31 Jan 2027.
+
+## Deployment notes
+
+This service runs on Render's free tier. The instance sleeps after ~15 minutes without traffic; a keep-alive cron pings `/health` every 10 minutes. If you receive a 502, the instance is waking up — wait ~60 seconds and retry, or wake it explicitly:
+
+**PowerShell (Windows):**
+`1..6 | ForEach-Object { try { Invoke-WebRequest -Uri https://tomato-live-api-6e68.onrender.com/health -UseBasicParsing | Out-Null; break } catch { Start-Sleep 15 } }; "service awake"`
+
+**Bash (macOS/Linux):**
+`until curl -fsS https://tomato-live-api-6e68.onrender.com/health >/dev/null 2>&1; do sleep 15; done; echo "service awake"`
+
+Live deployment: use the wake command above + `/docs` and the documented endpoints. DB-invariant and p95 checks require `--db-url` to be the SAME database the target API uses, so they only apply when testing your own deployment.
 - In-process worker loops (dispatch jobs, offer timeouts, write-behind, sweeper, delay classifier) start automatically in the FastAPI lifespan; no separate worker dyno is required.
 - Redis is a speed layer: if it is momentarily unavailable, location writes degrade and dispatch/tracking fall back as documented in ARCHITECTURE.md. PostgreSQL remains the source of truth.
