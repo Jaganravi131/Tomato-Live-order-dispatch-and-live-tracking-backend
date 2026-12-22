@@ -53,6 +53,25 @@ async def check_database(timeout_seconds: float = 5.0) -> None:
     await asyncio.wait_for(check(), timeout=timeout_seconds)
 
 
+async def log_riders_columns(timeout_seconds: float = 5.0) -> list[str]:
+    async def inspect_columns() -> list[str]:
+        from sqlalchemy import inspect
+
+        engine = get_engine()
+        async with engine.connect() as connection:
+
+            def columns(sync_connection):
+                inspector = inspect(sync_connection)
+                if "riders" not in inspector.get_table_names():
+                    return []
+                return sorted(column["name"] for column in inspector.get_columns("riders"))
+
+            return await connection.run_sync(columns)
+
+    columns = await asyncio.wait_for(inspect_columns(), timeout=timeout_seconds)
+    return columns
+
+
 async def create_tables(timeout_seconds: float = 5.0) -> None:
     async def create() -> None:
         engine = get_engine()

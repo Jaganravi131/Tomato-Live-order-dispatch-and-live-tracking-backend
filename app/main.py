@@ -27,11 +27,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         raise
 
     try:
-        logger.info("startup: create tables starting")
+        logger.info("startup: create tables starting (fresh DB fallback)")
         await db.create_tables(timeout_seconds=5.0)
         logger.info(
             "startup: tables ok: users restaurants riders orders order_events payments jobs"
         )
+        rider_columns = await db.log_riders_columns(timeout_seconds=5.0)
+        logger.info("startup: riders columns=%s", rider_columns)
     except Exception as exc:
         logger.exception("startup: table creation failed: %s", exc)
         raise
