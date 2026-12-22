@@ -1,0 +1,99 @@
+from datetime import UTC, datetime
+
+from fastapi import HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.deps import CurrentUser
+from app.models.orders import Job, Order, OrderEvent
+
+
+def _error(status_code: int, code: str, message: str, details=None) -> HTTPException:
+    return HTTPException(
+        status_code=status_code, detail={"code": code, "message": message, "details": details or []}
+    )
+
+
+async def transition(
+    order: Order,
+    to_status: str,
+    actor: CurrentUser,
+    session: AsyncSession,
+    reason: str | None = None,
+) -> Order:
+    from_status = order.status
+
+    allowed = {
+        ("PLACED", "ACCEPTED"),
+        ("ACCEPTED", "READY"),
+        ("READY", "PICKED_UP"),
+        ("PICKED_UP", "DELIVERED"),
+        ("PLACED", "CANCELLED"),
+        ("ACCEPTED", "CANCELLED"),
+        ("READY", "CANCELLED"),
+    }
+    if (from_status, to_status) not in allowed:
+        message = (
+            "Post-pickup cancellation is not allowed; contact support"
+            if from_status in {"PICKED_UP", "DELIVERED"}
+            else "Illegal state transition"
+        )
+        raise _error(409, "ILLEGAL_TRANSITION", message)
+
+    if actor.role == "restaurant":
+        allowed_restaurants = getattr(actor.claims, "get", lambda _key, _default=None: _default)(
+            "rest_id"
+        )
+        if allowed_restaurants and str(allowed_restaurants) != str(order.restaurant_id):
+            raise _error(403, "FORBIDDEN", "Restaurant cannot change this order")
+
+    if from_status == "PLACED" and to_status == "ACCEPTED":
+        if actor.role not in {"restaurant", "admin"}:
+            raise _error(403, "FORBIDDEN", "Only the restaurant or admin can accept this order")
+        if order.payment_status != "succeeded":
+            raise _error(409, "PAYMENT_REQUIRED", "Payment success is required")
+
+    if from_status == "ACCEPTED" and to_status == "READY":
+        if actor.role not in {"restaurant", "admin"}:
+            raise _error(403, "FORBIDDEN", "Only the restaurant or admin can mark this order ready")
+
+    if to_status in {"CANCELLED"}:
+        if actor.role == "customer":
+            if reason is None or not reason.strip():
+                raise _error(
+                    400,
+                    "VALIDATION_ERROR",
+                    "Cancellation reason is required",
+                    [{"field": "reason", "issue": "required"}],
+                )
+
+    order.status = to_status
+    order.updated_at = datetime.now(UTC)
+    if to_status == "CANCELLED":
+        order.cancel_reason = reason
+
+    session.add(
+        OrderEvent(
+            order_id=order.id,
+            from_status=from_status,
+            to_status=to_status,
+            actor_role=actor.role,
+            actor_id=actor.user_id,
+            at=datetime.now(UTC),
+            meta={"reason": reason} if reason else {},
+        )
+    )
+
+    if from_status == "ACCEPTED" and to_status == "READY":
+        session.add(
+            Job(
+                type="dispatch",
+                payload={"order_id": order.id, "radius_idx": 0, "exclude": []},
+                run_at=datetime.now(UTC),
+            )
+        )
+
+    if from_status == "PICKED_UP" and to_status == "DELIVERED":
+        session.add(Job(type="classify", payload={"order_id": order.id}, run_at=datetime.now(UTC)))
+
+    await session.flush()
+    return order
