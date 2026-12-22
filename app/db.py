@@ -31,6 +31,9 @@ def get_engine():
     engine_kwargs = {"pool_pre_ping": True}
     if async_url.drivername == "postgresql+asyncpg":
         engine_kwargs["connect_args"] = {"ssl": _postgres_ssl(database_url)}
+        # Concurrent dispatch workers and HTTP requests share this pool.
+        engine_kwargs["pool_size"] = 10
+        engine_kwargs["max_overflow"] = 20
     return create_async_engine(async_url, **engine_kwargs)
 
 
