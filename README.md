@@ -1,0 +1,141 @@
+# Tomato Live — Order Dispatch & Live Tracking Backend
+
+One-deployable backend for food delivery dispatch: FastAPI + PostgreSQL + Redis + SSE, with a Postgres-backed job worker, race-safe dispatch, signed payment webhooks, live tracking/ETA, and a grounded AI support agent.
+
+- API docs: `/docs` (Swagger UI), raw spec: `/api/openapi.json`
+- Health check: `GET /health`
+
+## Setup
+
+Prerequisites: Python 3.12+, PostgreSQL 14+ (Neon works), Redis 6+ (Upstash works).
+
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+source .venv/bin/activate
+pip install -e ".[dev]"
+cp .env.example .env   # fill in values from your local Postgres/Redis
+alembic upgrade head
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+Run tests and lint:
+
+```bash
+python -m ruff check app tests alembic
+python -m ruff format --check app tests alembic
+python -m pytest -q
+```
+
+`TEST_DATABASE_URL` is optional; when set to a real PostgreSQL URL the migration test runs Alembic against Postgres too. CI provisions `postgres:16` and sets it automatically.
+
+## Environment variables
+
+| Name | Required | Default | Purpose |
+|---|---|---|---|
+| `DATABASE_URL` | yes | — | PostgreSQL URL (`postgresql://...` becomes `postgresql+asyncpg`; `sslmode` is honoured, Neon TLS works) |
+| `REDIS_URL` | yes | — | Redis URL for GEO index, liveness keys, and pub/sub (TLS `rediss://` supported) |
+| `JWT_SECRET` | yes | — | HS256 signing secret for access/eval tokens; never commit it |
+| `WEBHOOK_SECRET` | yes | — | HMAC secret for `/api/payments/webhook`; test value `whsec_aiopen_r2_test` |
+| `EVAL_ENABLED` | no | `false` | Enables `POST /api/eval/actors`; when false it returns 404 `EVAL_DISABLED` |
+| `GROQ_API_KEY` | no | — | Groq API key for the support agent; missing/unreachable falls back to deterministic answers |
+| `JWT_TTL_HOURS` | no | `24` | Normal token lifetime; eval tokens are fixed at 48h |
+| `DISPATCH_RADII` | no | `3,6,10` | Expanding dispatch search radii in km |
+| `OFFER_TTL_SECONDS` | no | `30` | Offer acceptance window |
+| `RIDER_OFFLINE_SECONDS` | no | `60` | Ping freshness / offline threshold |
+| `PING_INTERVAL_SECONDS` | no | `5` | Expected rider ping cadence |
+| `ADMIN_EMAIL` | yes for deploy | — | Seeded admin login email (created/updated at startup) |
+| `ADMIN_PASSWORD` | yes for deploy | — | Seeded admin password |
+| `PORT` | no | `8000` | Local listen port |
+
+`.env.example` contains the variable names only; no real secrets are stored in the repo.
+
+## Test logins & eval flow
+
+- **Admin:** seeded at startup from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. Log in with `POST /api/auth/login` and `{ "email": "...", "password": "..." }`.
+- **Customer / restaurant / rider:** self-register at `POST /api/auth/register`. Rider registration requires `capacity >= 1`; restaurant registration requires `lat`/`lng`.
+- **Eval actors:** with `EVAL_ENABLED=true`, create clustered actors and receive 48h JWTs in one call:
+
+```bash
+curl -s -X POST "$BASE/api/eval/actors" \
+  -H "Content-Type: application/json" \
+  -d '{"riders":100,"restaurants":5,"customers":200,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}'
+```
+
+Response shape is fixed: `{riders:[{id,token,capacity}], restaurants:[{id,token}], customers:[{id,token}]}`.
+
+## Feature status matrix
+
+| Code | Feature | Status | Evidence |
+|---|---|---|---|
+| M1 | Auth, RBAC, validation, error envelope, `/docs` | ✅ Done | `tests/test_auth.py`, `tests/test_error_envelope.py` |
+| M2 | State machine, idempotent order creation, order events | ✅ Done | `tests/test_state_machine.py`, `tests/test_idempotency.py` |
+| M3 | Redis location pings, geo nearest-rider, write-behind, offline sweeper | ✅ Done | `tests/test_locations.py`, `tests/test_rider_location.py` |
+| M4 | Postgres job queue, dispatch, offers, timeout, atomic accept/capacity | ✅ Done | `tests/test_dispatch_race.py` |
+| M5 | SSE tracking stream + deterministic ETA | ✅ Done | `tests/test_tracking.py` |
+| M6 | Signed payment webhook (HMAC, replay/duplicate protection) | ✅ Done | `tests/test_webhook.py` |
+| M7 | Grounded AI support tools + deterministic fallback + delay classification | ✅ Done | `tests/test_support.py` |
+| G1 | Concurrency/race test suite with DB invariants | ✅ Done | `tests/test_dispatch_race.py` (a, a2, b, c, d) |
+| G2 | Black-box HTTP simulator (`scripts/simulate.py`) | ✅ Done | `tests/test_simulator_smoke.py` |
+| Bonus | Batching, surge-aware dispatch, rate limiting, token denylist, silent-rider re-dispatch | ⏳ Backlog | Not started; see SPEC §15 |
+
+## AI usage log
+
+- **Coding assistant:** OpenCode with the DeepSeek V4.1 Flash (free) model was used throughout slices S1–S7 as a pair-programmer for code generation, test scaffolding, debugging, and documentation drafts.
+- **Runtime product AI:** Groq `llama-3.3-70b-versatile` (temperature 0.2) for the `POST /api/support/ask` tool-calling loop and delay-reason classification confirmation. The deterministic fallback runs the same scoped tools and template renderer when Groq is unavailable, so M7 never depends on model availability.
+- **Verified by hand:**
+  - Every code change was reviewed and exercised through local `pytest`, `ruff check`, and `ruff format --check`.
+  - Dispatch race tests and DB invariants (`active_load == COUNT(active)`, single active assignment per order, capacity bounds) were run locally and on CI.
+  - Migrations were verified against a local PostgreSQL 19 instance (`alembic upgrade head` from empty DB) and in CI against `postgres:16`.
+  - No secrets were generated or committed by AI; `.env.example` lists names only.
+  - The simulator was smoke-tested against the in-process ASGI app (`tests/test_simulator_smoke.py`).
+
+## SSE usage examples
+
+`GET /api/orders/{id}/track` accepts the JWT in the `Authorization` header (preferred for curl/tests) or in `?token=` for browser `EventSource`.
+
+```bash
+# Header auth
+curl -N -H "Authorization: Bearer $TOKEN" \
+  "$BASE/api/orders/$ORDER_ID/track"
+
+# Query-token auth (EventSource-style)
+curl -N "$BASE/api/orders/$ORDER_ID/track?token=$TOKEN"
+```
+
+Events: `snapshot`, `location`, `status`, `eta`; heartbeat comment `: ping` every 15s; reconnect hint `retry: 3000`.
+
+## Simulator (G2)
+
+Black-box via HTTP. Defaults to 200 orders, 100 riders, 5 restaurants, capacity 2; requires `EVAL_ENABLED=true` on the target.
+
+```bash
+python scripts/simulate.py --base http://localhost:8000 --orders 200 --riders 100
+```
+
+Riders random-walk and ping, restaurants progress orders to READY, customers pay through the signed webhook, riders poll offers and accept after a random 1–25s delay, then pick up and deliver. The script asserts zero double assignments, capacity never exceeded, all orders DELIVERED, `active_load == COUNT(active)` when `--db-url` (or `DATABASE_URL`) is supplied, and p95 READY→offer < 2s, then prints a summary table.
+
+## Test log
+
+Local run (`pytest -q`):
+
+```text
+........................................................................ [100%]
+62 passed, 1 skipped
+```
+
+(Exact count updates with new tests; CI runs the same suite on push with `ruff check app tests`.)
+
+CI workflow: `.github/workflows/ci.yml` runs Ruff and pytest against SQLite + a `postgres:16` service (used by the PostgreSQL migration test).
+
+## Deployment note
+
+Render web service (one deployable):
+
+- Build: `pip install -e .`
+- Start: `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- Health check path: `/health`
+- Set all required env vars from the table above; keep `EVAL_ENABLED=true` for the evaluation window and `WEBHOOK_SECRET=whsec_aiopen_r2_test`.
+- Free-tier keep-alive: point an external cron (for example cron-job.org) at `/health` every 10 minutes until 31 Jan 2027.
+- In-process worker loops (dispatch jobs, offer timeouts, write-behind, sweeper, delay classifier) start automatically in the FastAPI lifespan; no separate worker dyno is required.
+- Redis is a speed layer: if it is momentarily unavailable, location writes degrade and dispatch/tracking fall back as documented in ARCHITECTURE.md. PostgreSQL remains the source of truth.
