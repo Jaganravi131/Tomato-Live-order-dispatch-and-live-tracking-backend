@@ -1,8 +1,10 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import CurrentUser, require_role
+from app.db import get_db
 from app.redis import get_client
 from app.schemas.riders import RiderLocationRequest
 from app.services.locations import ingest_location
@@ -21,6 +23,7 @@ async def rider_location(
     rider_id: str,
     payload: RiderLocationRequest,
     user: CurrentUser = Depends(require_role("rider", "admin")),
+    session: AsyncSession = Depends(get_db),
 ):
     actor_rider_id = user.claims.get("rid")
     if user.role == "rider" and str(actor_rider_id or "") != str(rider_id):
@@ -38,5 +41,12 @@ async def rider_location(
         )
     except Exception:
         raise _error(503, "DEPENDENCY_UNAVAILABLE", "Redis location store unavailable")
+
+    try:
+        from app.services.tracking import publish_rider_ping
+
+        await publish_rider_ping(session, rider_id, payload.lat, payload.lng, payload.speed_kmh)
+    except Exception:
+        pass
 
     return {"ok": True, "last_seen_at": datetime.fromtimestamp(now, UTC).isoformat()}

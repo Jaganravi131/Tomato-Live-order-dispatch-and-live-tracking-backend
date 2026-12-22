@@ -185,4 +185,7 @@ async def change_order_status(
     await transition(order, payload.status, user, session, payload.reason)
     await session.commit()
     await session.refresh(order)
+    from app.services.tracking import publish_status_and_eta
+
+    await publish_status_and_eta(session, order, user.role)
     return OrderResponse.model_validate(order)
