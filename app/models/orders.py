@@ -98,6 +98,7 @@ class Assignment(Base):
             "order_id",
             unique=True,
             postgresql_where=text("status = 'active'"),
+            sqlite_where=text("status = 'active'"),
         ),
     )
 
@@ -122,6 +123,7 @@ class Offer(Base):
             "order_id",
             unique=True,
             postgresql_where=text("status = 'pending'"),
+            sqlite_where=text("status = 'pending'"),
         ),
     )
 

@@ -146,6 +146,14 @@ async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
         rider = await session.scalar(select(Rider).where(Rider.id == rider_id))
         if rider is None or rider.active_load >= rider.capacity:
             continue
+        pending_offers = await session.scalar(
+            select(func.count(Offer.id)).where(
+                Offer.rider_id == rider_id,
+                Offer.status == "pending",
+            )
+        )
+        if rider.active_load + int(pending_offers or 0) >= rider.capacity:
+            continue
         if redis is not None:
             try:
                 mirror = await redis.get(f"rider:{rider_id}:load")
@@ -423,12 +431,8 @@ async def accept_offer(rider_id: str, offer_id: str, session_factory=None) -> di
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=UTC)
         if expires_at <= datetime.now(UTC):
-            await session.execute(
-                update(Offer)
-                .where(Offer.id == offer_id, Offer.status == "pending")
-                .values(status="expired")
-            )
-            await session.commit()
+            # Expiry is owned by the offer_timeout job; a late accept must not
+            # steal that side effect or the order could lose its re-dispatch.
             raise DispatchConflict("OFFER_EXPIRED", "Offer has expired")
 
         result = await session.execute(
