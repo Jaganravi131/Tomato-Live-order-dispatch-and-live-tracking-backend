@@ -42,5 +42,12 @@ class Rider(Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), unique=True, nullable=False)
     capacity: Mapped[int] = mapped_column(Integer, nullable=False)
     active_load: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(
+        Enum("offline", "online", name="rider_status"), nullable=False, default="offline"
+    )
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ewma_speed_kmh: Mapped[float] = mapped_column(Float, nullable=False, default=20.0)
 
     user: Mapped["User"] = relationship(back_populates="rider")
