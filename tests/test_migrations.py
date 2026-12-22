@@ -4,19 +4,21 @@ import subprocess
 import sys
 
 
-def test_baseline_revision_fresh_sqlite(tmp_path, monkeypatch):
-    db_file = tmp_path / "fresh.db"
-    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file}")
-
+def _run_alembic_upgrade(db_file, url: str) -> subprocess.CompletedProcess:
     env = os.environ.copy()
-    env["DATABASE_URL"] = f"sqlite:///{db_file}"
-    result = subprocess.run(
+    env["DATABASE_URL"] = url
+    return subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def test_baseline_revision_fresh_sqlite(tmp_path):
+    db_file = tmp_path / "fresh.db"
+    result = _run_alembic_upgrade(db_file, f"sqlite+aiosqlite:///{db_file}")
     assert result.returncode == 0, result.stderr
 
     connection = sqlite3.connect(db_file)
@@ -34,7 +36,7 @@ def test_baseline_revision_fresh_sqlite(tmp_path, monkeypatch):
     }.issubset(tables)
 
 
-def test_existing_riders_table_is_upgraded(tmp_path, monkeypatch):
+def test_existing_riders_table_is_upgraded(tmp_path):
     db_file = tmp_path / "stale.db"
     connection = sqlite3.connect(db_file)
     connection.execute("CREATE TABLE users (id VARCHAR PRIMARY KEY, email VARCHAR)")
@@ -47,15 +49,7 @@ def test_existing_riders_table_is_upgraded(tmp_path, monkeypatch):
     connection.commit()
     connection.close()
 
-    env = os.environ.copy()
-    env["DATABASE_URL"] = f"sqlite:///{db_file}"
-    result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = _run_alembic_upgrade(db_file, f"sqlite+aiosqlite:///{db_file}")
     assert result.returncode == 0, result.stderr
 
     connection = sqlite3.connect(db_file)
@@ -69,6 +63,14 @@ def test_existing_riders_table_is_upgraded(tmp_path, monkeypatch):
         "ewma_speed_kmh",
     }.issubset(columns)
     connection.close()
+
+
+def test_alembic_env_reuses_app_engine_factory():
+    source = open("alembic/env.py", encoding="utf-8").read()
+    assert "from app.db import dispose_engine, get_engine" in source
+    assert "connectable = get_engine()" in source
+    assert "async_engine_from_config" not in source
+    assert "create_engine(" not in source
 
 
 def test_stale_riders_schema_strategy_is_check_first():
