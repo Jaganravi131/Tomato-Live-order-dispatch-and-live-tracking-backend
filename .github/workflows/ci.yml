@@ -7,6 +7,12 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: sqlite+aiosqlite:///:memory:
+      JWT_SECRET: ci-test-secret-not-for-production
+      JWT_TTL_HOURS: "24"
+      ADMIN_EMAIL: admin@example.com
+      ADMIN_PASSWORD: ci-admin-password
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

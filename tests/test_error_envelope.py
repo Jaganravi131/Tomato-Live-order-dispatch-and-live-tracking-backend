@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import Body
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -5,12 +7,22 @@ from pydantic import BaseModel
 from app.main import create_app
 
 
+@asynccontextmanager
+async def _no_lifespan(_app):
+    yield
+
+
+def _without_lifespan(app):
+    app.router.lifespan_context = _no_lifespan
+    return app
+
+
 class ValidationPayload(BaseModel):
     count: int
 
 
 def test_not_found_uses_error_envelope() -> None:
-    with TestClient(create_app()) as client:
+    with TestClient(_without_lifespan(create_app())) as client:
         response = client.get("/missing")
 
     assert response.status_code == 404
@@ -24,7 +36,7 @@ def test_not_found_uses_error_envelope() -> None:
 
 
 def test_validation_error_uses_error_envelope() -> None:
-    app = create_app()
+    app = _without_lifespan(create_app())
 
     @app.post("/_test/validation")
     async def validation_probe(payload: ValidationPayload = Body(...)) -> dict[str, int]:

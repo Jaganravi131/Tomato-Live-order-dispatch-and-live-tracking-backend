@@ -25,11 +25,11 @@ def get_engine():
     database_url = get_settings().database_url
     if not database_url:
         raise RuntimeError("DATABASE_URL is not configured")
-    return create_async_engine(
-        _async_database_url(database_url),
-        pool_pre_ping=True,
-        connect_args={"ssl": ssl.create_default_context()},
-    )
+    async_url = _async_database_url(database_url)
+    engine_kwargs = {"pool_pre_ping": True}
+    if async_url.drivername == "postgresql+asyncpg":
+        engine_kwargs["connect_args"] = {"ssl": ssl.create_default_context()}
+    return create_async_engine(async_url, **engine_kwargs)
 
 
 @lru_cache
