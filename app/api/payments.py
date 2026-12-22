@@ -45,7 +45,16 @@ def _signature(header: str | None, raw_body: bytes, secret: str) -> None:
         raise _error(400, "PAYMENT_SIGNATURE_INVALID", "Invalid payment signature")
 
 
-@router.post("/payments/webhook")
+@router.post(
+    "/payments/webhook",
+    summary="Payment provider webhook",
+    description=(
+        "HMAC-SHA256 signed over `{t}.{raw_body}` with `X-Signature: t=...,v1=...`, "
+        "±300s window, idempotent per provider event id. Errors: 400 PAYMENT_SIGNATURE_INVALID, "
+        "400 PAYMENT_STALE_TIMESTAMP, 400 VALIDATION_ERROR, 404 NOT_FOUND, "
+        "503 DEPENDENCY_UNAVAILABLE."
+    ),
+)
 async def payment_webhook(request: Request, session: AsyncSession = Depends(get_db)):
     raw_body = await request.body()
     settings = get_settings()

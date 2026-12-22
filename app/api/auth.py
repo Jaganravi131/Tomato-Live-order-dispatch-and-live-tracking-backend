@@ -17,7 +17,16 @@ def _http_error(status_code: int, code: str, message: str, details=None) -> HTTP
     )
 
 
-@router.post("/auth/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/auth/register",
+    response_model=AuthResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register an account",
+    description=(
+        "Creates a user with one of the four roles and returns a JWT. "
+        "Errors: 409 VALIDATION_ERROR (email already registered), 422 VALIDATION_ERROR."
+    ),
+)
 async def register(
     payload: RegisterRequest, session: AsyncSession = Depends(get_db)
 ) -> AuthResponse:
@@ -76,7 +85,12 @@ async def register(
     )
 
 
-@router.post("/auth/login", response_model=AuthResponse)
+@router.post(
+    "/auth/login",
+    response_model=AuthResponse,
+    summary="Log in",
+    description="Exchanges email and password for a 24h JWT. Errors: 401 UNAUTHORIZED.",
+)
 async def login(payload: LoginRequest, session: AsyncSession = Depends(get_db)) -> AuthResponse:
     email = str(payload.email).lower()
     user = await session.scalar(select(User).where(User.email == email))

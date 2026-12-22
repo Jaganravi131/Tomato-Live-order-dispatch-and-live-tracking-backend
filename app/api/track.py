@@ -24,6 +24,12 @@ def _unauthorized(code="UNAUTHORIZED", message="Authentication required"):
 
 @router.get(
     "/orders/{order_id}/track",
+    summary="Track an order over SSE",
+    description=(
+        "Server-sent events: `snapshot`, `location`, `status`, `eta` plus a `: ping` "
+        "heartbeat every 15s. Auth via `Authorization: Bearer` or `?token=` "
+        "(EventSource cannot set headers). Errors: 401 UNAUTHORIZED/TOKEN_EXPIRED, 404 NOT_FOUND."
+    ),
     responses={200: {"content": {"text/event-stream": {}}}},
 )
 async def track_order(

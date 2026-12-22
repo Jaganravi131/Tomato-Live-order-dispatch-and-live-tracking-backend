@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,10 +21,20 @@ def _http_error(code: str, message: str):
     )
 
 
-@router.post("/riders/{rider_id}/offers/{offer_id}/accept")
+@router.post(
+    "/riders/{rider_id}/offers/{offer_id}/accept",
+    summary="Accept a dispatch offer",
+    description=(
+        "Atomically claims the offer, the order and one unit of rider capacity in a single "
+        "transaction (order locked before rider). Errors: 401 UNAUTHORIZED, "
+        "403 RIDER_TOKEN_MISMATCH, 409 OFFER_EXPIRED, 409 OFFER_NOT_PENDING, "
+        "409 ORDER_ALREADY_ASSIGNED, 409 CAPACITY_EXCEEDED."
+    ),
+)
 async def accept_rider_offer(
     rider_id: str,
     offer_id: str,
+    request: Request,
     user: CurrentUser = Depends(require_role("rider")),
 ):
     actor_rider_id = user.claims.get("rid")
@@ -40,12 +50,20 @@ async def accept_rider_offer(
             },
         )
     try:
-        return await accept_offer(rider_id=rider_id, offer_id=offer_id)
+        factory = getattr(request.app.state, "session_factory", None)
+        return await accept_offer(rider_id=rider_id, offer_id=offer_id, session_factory=factory)
     except DispatchConflict as exc:
         raise _http_error(exc.code, exc.message)
 
 
-@router.get("/riders/{rider_id}/offers")
+@router.get(
+    "/riders/{rider_id}/offers",
+    summary="List pending offers for a rider",
+    description=(
+        "Returns only pending, unexpired offers as `{offer_id, order_id}` items. "
+        "Errors: 401 UNAUTHORIZED, 403 RIDER_TOKEN_MISMATCH."
+    ),
+)
 async def list_rider_offers(
     rider_id: str,
     user: CurrentUser = Depends(require_role("rider")),

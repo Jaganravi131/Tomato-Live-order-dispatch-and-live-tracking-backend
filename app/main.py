@@ -76,6 +76,21 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await redis.close_client()
 
 
+def _require_idempotency_header(schema: dict) -> None:
+    """Contract: Idempotency-Key is required on POST /api/orders.
+
+    Runtime keeps returning 400 MISSING_IDEMPOTENCY_KEY (contract error code),
+    so the header stays optional at the framework layer and is marked required
+    only in the published OpenAPI document.
+    """
+    operation = schema.get("paths", {}).get("/api/orders", {}).get("post")
+    if not operation:
+        return
+    for parameter in operation.get("parameters", []):
+        if parameter.get("in") == "header" and parameter.get("name") == "Idempotency-Key":
+            parameter["required"] = True
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Tomato Live API",
@@ -100,6 +115,15 @@ def create_app() -> FastAPI:
     ):
         app.include_router(router, prefix="/api" if router is not health.router else "")
 
+    default_openapi = app.openapi
+
+    def custom_openapi() -> dict:
+        if app.openapi_schema is None:
+            app.openapi_schema = default_openapi()
+            _require_idempotency_header(app.openapi_schema)
+        return app.openapi_schema
+
+    app.openapi = custom_openapi
     return app
 
 

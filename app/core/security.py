@@ -23,6 +23,8 @@ def encode_jwt(
     ttl_hours: int | None = None,
     rid: str | None = None,
     rest_id: str | None = None,
+    cust_id: str | None = None,
+    actor: str | None = None,
 ) -> str:
     settings = get_settings()
     if not settings.jwt_secret:
@@ -40,6 +42,10 @@ def encode_jwt(
         payload["rid"] = rid
     if rest_id is not None:
         payload["rest_id"] = rest_id
+    if cust_id is not None:
+        payload["cust_id"] = cust_id
+    if actor is not None:
+        payload["actor"] = actor
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
 
 

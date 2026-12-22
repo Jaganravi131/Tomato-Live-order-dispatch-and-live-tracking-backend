@@ -10,7 +10,15 @@ from app.services.support import answer_question
 router = APIRouter(tags=["support"])
 
 
-@router.post("/support/ask", response_model=SupportAnswer)
+@router.post(
+    "/support/ask",
+    response_model=SupportAnswer,
+    summary="Ask the support agent",
+    description=(
+        "Tool-calling support agent scoped to the caller's own orders, with a deterministic "
+        "fallback when the LLM is unavailable. Errors: 401 UNAUTHORIZED, 422 VALIDATION_ERROR."
+    ),
+)
 async def ask_support(
     payload: SupportQuestion,
     user: CurrentUser = Depends(require_role("customer", "restaurant", "rider", "admin")),

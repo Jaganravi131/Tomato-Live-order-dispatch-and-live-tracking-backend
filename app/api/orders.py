@@ -19,10 +19,26 @@ def _error(status_code: int, code: str, message: str, details=None) -> HTTPExcep
     )
 
 
-@router.post("/orders", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/orders",
+    response_model=OrderResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Place an order",
+    description=(
+        "Creates an order for the authenticated customer. `Idempotency-Key` is required: "
+        "the same key with the same payload replays the original order "
+        "(`Idempotent-Replayed: true`), a different payload returns 409. "
+        "Errors: 400 MISSING_IDEMPOTENCY_KEY, 409 IDEMPOTENCY_CONFLICT, "
+        "403 FORBIDDEN, 422 VALIDATION_ERROR."
+    ),
+)
 async def create_order(
     payload: CreateOrderRequest,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    idempotency_key: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+        description="Client-generated unique key per order attempt.",
+    ),
     user: CurrentUser = Depends(require_role("customer", "admin")),
     session: AsyncSession = Depends(get_db),
 ):
@@ -105,7 +121,16 @@ async def create_order(
     return OrderResponse.model_validate(order)
 
 
-@router.get("/orders/{order_id}", response_model=OrderResponse)
+@router.get(
+    "/orders/{order_id}",
+    response_model=OrderResponse,
+    summary="Get one order",
+    description=(
+        "Returns the order with rider summary, ETA and delay reason when available. "
+        "Visible to the owning customer, the order's restaurant, the assigned rider and admins. "
+        "Errors: 401 UNAUTHORIZED, 404 NOT_FOUND (including orders the caller does not own)."
+    ),
+)
 async def get_order(
     order_id: str,
     user: CurrentUser = Depends(require_role("customer", "restaurant", "rider", "admin")),
@@ -137,7 +162,29 @@ async def get_order(
             user_record = await session.scalar(select(User).where(User.id == rider.user_id))
             rider_summary = {"id": rider.id, "name": user_record.name if user_record else None}
             if order.status in {"READY", "PICKED_UP"}:
-                eta_seconds = 900 if order.status == "READY" else 300
+                from app.services.tracking import eta_payload
+
+                restaurant = await session.scalar(
+                    select(Restaurant).where(Restaurant.id == order.restaurant_id)
+                )
+                rider_position = (
+                    (float(rider.last_lat), float(rider.last_lng))
+                    if rider.last_lat is not None and rider.last_lng is not None
+                    else None
+                )
+                eta_seconds = eta_payload(
+                    status=order.status,
+                    rider_position=rider_position,
+                    rider_ewma_speed=rider.ewma_speed_kmh,
+                    restaurant=(
+                        (float(restaurant.lat), float(restaurant.lng)) if restaurant else None
+                    ),
+                    delivery=(float(order.delivery_lat), float(order.delivery_lng)),
+                    created_at=order.created_at,
+                    prep_minutes=int(getattr(restaurant, "prep_minutes", 10) or 10)
+                    if restaurant
+                    else 10,
+                )["eta_seconds"]
 
     data = {
         "id": order.id,
@@ -154,7 +201,16 @@ async def get_order(
     return OrderResponse.model_validate(data)
 
 
-@router.post("/orders/{order_id}/status", response_model=OrderResponse)
+@router.post(
+    "/orders/{order_id}/status",
+    response_model=OrderResponse,
+    summary="Change order status",
+    description=(
+        "Applies one legal state-machine transition and writes an order event. "
+        "Errors: 400 VALIDATION_ERROR, 401 UNAUTHORIZED, 403 FORBIDDEN, "
+        "404 NOT_FOUND, 409 ILLEGAL_TRANSITION, 409 PAYMENT_REQUIRED."
+    ),
+)
 async def change_order_status(
     order_id: str,
     payload: StatusRequest,

@@ -18,7 +18,15 @@ def _error(status_code: int, code: str, message: str, details=None) -> HTTPExcep
     )
 
 
-@router.post("/riders/{rider_id}/location")
+@router.post(
+    "/riders/{rider_id}/location",
+    summary="Ingest a rider location ping",
+    description=(
+        "Writes one atomic Redis ping (GEO + last-seen + alive TTL) and fans out tracking events. "
+        "Errors: 401 UNAUTHORIZED, 403 RIDER_TOKEN_MISMATCH, 422 VALIDATION_ERROR, "
+        "503 DEPENDENCY_UNAVAILABLE when Redis is down."
+    ),
+)
 async def rider_location(
     rider_id: str,
     payload: RiderLocationRequest,
