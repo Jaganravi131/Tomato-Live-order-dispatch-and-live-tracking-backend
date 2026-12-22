@@ -131,7 +131,7 @@ async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
         ).all()
         candidates = [rider.id for rider in db_riders]
 
-    # Filter DB capacity and Redis load mirror. DB is authoritative.
+    # Filter DB capacity and Redis load mirror in bulk. DB is authoritative.
     viable: list[str] = []
     try:
         from app.redis import get_client
@@ -140,28 +140,49 @@ async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
     except Exception:
         redis = None
 
-    for rider_id in candidates:
-        if rider_id in exclude:
-            continue
-        rider = await session.scalar(select(Rider).where(Rider.id == rider_id))
-        if rider is None or rider.active_load >= rider.capacity:
-            continue
-        pending_offers = await session.scalar(
-            select(func.count(Offer.id)).where(
-                Offer.rider_id == rider_id,
-                Offer.status == "pending",
+    if candidates:
+        riders = (await session.scalars(select(Rider).where(Rider.id.in_(candidates)))).all()
+        riders_by_id = {str(rider.id): rider for rider in riders}
+        pending_rows = (
+            await session.execute(
+                select(Offer.rider_id, func.count(Offer.id))
+                .where(Offer.rider_id.in_(candidates), Offer.status == "pending")
+                .group_by(Offer.rider_id)
             )
-        )
-        if rider.active_load + int(pending_offers or 0) >= rider.capacity:
-            continue
-        if redis is not None:
+        ).all()
+        pending_by_rider = {str(rider_id): int(count) for rider_id, count in pending_rows}
+
+        mirrors: dict[str, str | None] = {}
+        if redis is not None and len(candidates) > 1:
             try:
-                mirror = await redis.get(f"rider:{rider_id}:load")
-                if mirror is not None and int(mirror) >= rider.capacity:
-                    continue
+                pipeline = redis.pipeline(transaction=False)
+                for rider_id in candidates:
+                    pipeline.get(f"rider:{rider_id}:load")
+                values = await pipeline.execute()
+                mirrors = dict(zip(candidates, values, strict=False))
             except Exception:
-                pass
-        viable.append(rider_id)
+                mirrors = {}
+
+        for rider_id in candidates:
+            if rider_id in exclude:
+                continue
+            rider = riders_by_id.get(str(rider_id))
+            if rider is None or rider.active_load >= rider.capacity:
+                continue
+            pending = pending_by_rider.get(str(rider_id), 0)
+            if rider.active_load + pending >= rider.capacity:
+                continue
+            if redis is not None:
+                try:
+                    if rider_id in mirrors:
+                        mirror = mirrors[rider_id]
+                    else:
+                        mirror = await redis.get(f"rider:{rider_id}:load")
+                    if mirror is not None and int(mirror) >= rider.capacity:
+                        continue
+                except Exception:
+                    pass
+            viable.append(rider_id)
 
     if viable:
         rider_id = viable[0]
@@ -368,25 +389,57 @@ async def listen_dispatch_jobs(stop_event: asyncio.Event) -> None:
         raw_connection.remove_listener("dispatch_jobs", on_notify)
 
 
-async def run_worker_forever(stop_event: asyncio.Event | None = None, session_factory=None) -> None:
-    worker_id = f"worker-{uuid.uuid4()}"
-    listener_task = None
-    if stop_event is not None:
-        listener_task = asyncio.create_task(listen_dispatch_jobs(stop_event))
+DEFAULT_WORKER_CONCURRENCY = 8
+
+
+def _worker_concurrency(session_factory=None) -> int:
+    try:
+        maker = resolve_session_maker(session_factory or get_session_factory)
+        bind = maker.kw.get("bind")
+        if bind is not None and getattr(bind.dialect, "name", None) == "sqlite":
+            return 1
+    except Exception:
+        return 1
+    return DEFAULT_WORKER_CONCURRENCY
+
+
+async def _worker_loop(worker_id: str, session_factory=None, stop_event=None) -> None:
     while stop_event is None or not stop_event.is_set():
         try:
             ran = await run_job_once(session_factory=session_factory, worker_id=worker_id)
-            await asyncio.sleep(0.1 if ran else 0.1)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("worker loop failed")
-            await asyncio.sleep(0.1)
+            ran = False
+        if not ran:
+            await asyncio.sleep(0.5 if stop_event is None else 0.25)
 
-    if listener_task is not None:
-        listener_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await listener_task
+
+async def run_worker_forever(
+    stop_event: asyncio.Event | None = None,
+    session_factory=None,
+    concurrency: int | None = None,
+) -> None:
+    base_id = f"worker-{uuid.uuid4()}"
+    listener_task = None
+    workers = [
+        asyncio.create_task(_worker_loop(f"{base_id}-{index}", session_factory, stop_event))
+        for index in range(concurrency or _worker_concurrency(session_factory))
+    ]
+    if stop_event is not None:
+        listener_task = asyncio.create_task(listen_dispatch_jobs(stop_event))
+    try:
+        await asyncio.gather(*workers)
+    finally:
+        for task in workers:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        if listener_task is not None:
+            listener_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await listener_task
 
 
 async def reconcile_rider_loads(session_factory=None) -> int:

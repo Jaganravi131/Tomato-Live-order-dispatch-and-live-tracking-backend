@@ -1,10 +1,11 @@
 import asyncio
+import json
 import logging
 import time
 from datetime import UTC, datetime, timedelta
 
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.db import get_session_factory
@@ -75,6 +76,7 @@ async def nearest_rider(
     client: Redis, lng: float, lat: float, radii=(3, 6, 10), exclude=(), capacity_limit=None
 ):
     now = time.time()
+    excluded = {str(member_id) for member_id in exclude}
     for radius in radii:
         member_ids = await client.geosearch(
             "riders:geo",
@@ -85,15 +87,24 @@ async def nearest_rider(
             sort="ASC",
             count=60,
         )
+        ids = [str(member_id) for member_id in member_ids if str(member_id) not in excluded]
+        if not ids:
+            continue
+
+        # One pipelined round-trip for liveness + freshness on all candidates.
+        pipeline = client.pipeline(transaction=False)
+        for member_id in ids:
+            pipeline.exists(f"rider:{member_id}:alive")
+            pipeline.zscore(f"rider:{member_id}:lastseen", member_id)
+        results = await pipeline.execute()
+
         candidates = []
-        for member_id in member_ids:
-            if member_id in exclude:
+        for index, member_id in enumerate(ids):
+            alive = results[index * 2]
+            lastseen_score = results[index * 2 + 1]
+            if not alive or lastseen_score is None:
                 continue
-            alive = await client.exists(f"rider:{member_id}:alive")
-            if not alive:
-                continue
-            lastseen_score = await client.zscore(f"rider:{member_id}:lastseen", member_id)
-            if lastseen_score is None or now - float(lastseen_score) > 60:
+            if now - float(lastseen_score) > 60:
                 continue
             candidates.append(member_id)
         if candidates:
@@ -104,50 +115,79 @@ async def nearest_rider(
 async def write_behind_flush(session_factory=None) -> int:
     redis_module = __import__("app.redis", fromlist=["get_client"])
     redis = redis_module.get_client()
-    rider_ids = await redis.zrange("rider:dirty", 0, -1)
+    rider_ids = [str(rider_id) for rider_id in await redis.zrange("rider:dirty", 0, -1)]
     if not rider_ids:
         return 0
 
-    rows = []
+    positions: dict[str, dict] = {}
+    pipeline = redis.pipeline(transaction=False)
+    for rider_id in rider_ids:
+        pipeline.hgetall(f"rider:{rider_id}:pos")
+    values = await pipeline.execute()
+    positions = {rider_id: value or {} for rider_id, value in zip(rider_ids, values, strict=False)}
+
     factory = session_factory or get_session_factory
     session_maker = resolve_session_maker(factory)
     async with session_maker() as session:
+        riders = (await session.scalars(select(Rider).where(Rider.id.in_(rider_ids)))).all()
+        riders_by_id = {str(rider.id): rider for rider in riders}
+        records = []
         for rider_id in rider_ids:
-            pos = await redis.hgetall(f"rider:{rider_id}:pos")
-            if not pos:
+            pos = positions.get(rider_id) or {}
+            rider = riders_by_id.get(rider_id)
+            if not pos or rider is None:
                 continue
-            rider = await session.scalar(select(Rider).where(Rider.id == rider_id))
-            if rider is None:
-                continue
-            speed = ewma_speed(
-                rider.ewma_speed_kmh,
-                float(pos.get("speed", 0)) if float(pos.get("speed", 0)) > 0 else None,
-            )
+            speed_raw = float(pos.get("speed", 0) or 0)
+            speed = ewma_speed(rider.ewma_speed_kmh, speed_raw if speed_raw > 0 else None)
             ts = float(pos.get("ts", time.time()))
-            rows.append(
-                (
-                    rider_id,
-                    float(pos["lat"]),
-                    float(pos["lng"]),
-                    datetime.fromtimestamp(ts, UTC),
-                    speed,
-                )
+            records.append(
+                {
+                    "id": rider_id,
+                    "lat": float(pos["lat"]),
+                    "lng": float(pos["lng"]),
+                    "seen_at": datetime.fromtimestamp(ts, UTC),
+                    "ewma_kmh": speed,
+                }
             )
 
-        if rows:
-            for rider_id, lat, lng, seen_at, ewma in rows:
-                rider = await session.scalar(select(Rider).where(Rider.id == rider_id))
-                if rider:
-                    rider.last_lat = lat
-                    rider.last_lng = lng
-                    rider.last_seen_at = seen_at
-                    rider.ewma_speed_kmh = ewma
+        if records:
+            if session.bind.dialect.name == "postgresql":
+                payload = json.dumps(
+                    [
+                        {
+                            **record,
+                            "seen_at": record["seen_at"].isoformat(),
+                        }
+                        for record in records
+                    ]
+                )
+                await session.execute(
+                    text(
+                        "UPDATE riders AS r "
+                        "SET last_lat = v.lat, last_lng = v.lng, last_seen_at = v.seen_at, "
+                        "ewma_speed_kmh = v.ewma_kmh, status = 'online' "
+                        "FROM jsonb_to_recordset(CAST(:payload AS jsonb)) AS v("
+                        "id text, lat double precision, lng double precision, "
+                        "seen_at timestamptz, ewma_kmh double precision) "
+                        "WHERE r.id = v.id"
+                    ),
+                    {"payload": payload},
+                )
+            else:
+                for record in records:
+                    rider = riders_by_id.get(record["id"])
+                    if rider is None:
+                        continue
+                    rider.last_lat = record["lat"]
+                    rider.last_lng = record["lng"]
+                    rider.last_seen_at = record["seen_at"]
+                    rider.ewma_speed_kmh = record["ewma_kmh"]
                     rider.status = "online"
             await session.commit()
 
     await redis.zrem("rider:dirty", *rider_ids)
-    logger.info("write-behind flushed %d riders", len(rows))
-    return len(rows)
+    logger.info("write-behind flushed %d riders", len(records))
+    return len(records)
 
 
 async def sweeper(session_factory=None) -> int:

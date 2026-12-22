@@ -21,6 +21,35 @@ class FakeRedis:
     async def zscore(self, key, member):
         return self.values.get(f"{key}:{member}", time.time())
 
+    def pipeline(self, transaction=False):
+        self_fake = self
+
+        class _SyncPipeline:
+            def __init__(self):
+                self._ops = []
+
+            def exists(self, key):
+                self._ops.append(("exists", key))
+
+            def zscore(self, key, member):
+                self._ops.append(("zscore", key, member))
+
+            def hgetall(self, key):
+                self._ops.append(("hgetall", key))
+
+            async def execute(self):
+                results = []
+                for op in self._ops:
+                    if op[0] == "exists":
+                        results.append(1 if self_fake.values.get(op[1]) else 0)
+                    elif op[0] == "hgetall":
+                        results.append(self_fake.values.get(op[1], {}))
+                    else:
+                        results.append(self_fake.values.get(f"{op[1]}:{op[2]}", time.time()))
+                return results
+
+        return _SyncPipeline()
+
     async def zrem(self, key, *members):
         for member in members:
             self.geo.pop(member, None)
