@@ -1,6 +1,7 @@
 """Tests proving bugs E27, E47, and concurrent transition issues (SPEC §4/§6)."""
 
 import asyncio
+
 import pytest
 from fastapi import HTTPException
 
@@ -153,7 +154,7 @@ async def test_concurrent_cancel_vs_pickled(test_db):
         assert failure_count == 1, f"Expected exactly 1 409, got {failure_count}"
 
         # Exactly one order_events row (the winner's)
-        from sqlalchemy import select, func
+        from sqlalchemy import func, select
         event_count = await session.scalar(
             select(func.count(OrderEvent.id)).where(OrderEvent.order_id == order.id)
         )
