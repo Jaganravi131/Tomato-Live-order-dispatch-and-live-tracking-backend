@@ -7,6 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.models.base import Base
 
+# Existing tests must not burst past rate limits; limiter tests flip this on explicitly.
+os.environ["RATE_LIMIT_ENABLED"] = "false"
+
 
 @pytest_asyncio.fixture
 async def test_db() -> AsyncIterator[async_sessionmaker[AsyncSession]]:

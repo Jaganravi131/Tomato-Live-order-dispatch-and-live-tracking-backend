@@ -44,6 +44,10 @@ python -m pytest -q
 | `OFFER_TTL_SECONDS` | no | `30` | Offer acceptance window |
 | `RIDER_OFFLINE_SECONDS` | no | `60` | Ping freshness / offline threshold |
 | `PING_INTERVAL_SECONDS` | no | `5` | Expected rider ping cadence |
+| `RATE_LIMIT_ENABLED` | no | `true` | Master switch for Redis token-bucket rate limiting |
+| `RATE_LIMIT_GLOBAL` | no | `1200` | Global tokens per minute per authenticated JWT subject |
+| `RATE_LIMIT_LOCATION` | no | `120` | Location ping tokens per minute per rider id |
+| `RATE_LIMIT_SUPPORT` | no | `30` | Support ask tokens per minute per JWT subject |
 | `ADMIN_EMAIL` | yes for deploy | — | Seeded admin login email (created/updated at startup) |
 | `ADMIN_PASSWORD` | yes for deploy | — | Seeded admin password |
 | `PORT` | no | `8000` | Local listen port |
@@ -77,7 +81,8 @@ Response shape is fixed: `{riders:[{id,token,capacity}], restaurants:[{id,token}
 | M7 | Grounded AI support tools + deterministic fallback + delay classification | ✅ Done | `tests/test_support.py` |
 | G1 | Concurrency/race test suite with DB invariants | ✅ Done | `tests/test_dispatch_race.py` (a, a2, b, c, d) |
 | G2 | Black-box HTTP simulator (`scripts/simulate.py`) | ✅ Done | `tests/test_simulator_smoke.py` |
-| Bonus | Batching, surge-aware dispatch, rate limiting, token denylist, silent-rider re-dispatch | ⏳ Backlog | Not started; see SPEC §15 |
+| S8a | Bonus: Redis token-bucket rate limiting (global/location/support) | ✅ Done | `tests/test_rate_limit.py` |
+| Bonus | Batching, surge-aware dispatch, token denylist, silent-rider re-dispatch | ⏳ Backlog | Not started; see SPEC §15 |
 
 ## AI usage log
 
@@ -132,9 +137,9 @@ Riders random-walk and ping, restaurants progress orders to READY, customers pay
 Local run (`pytest -q`):
 
 ```text
-.............................................s.......................... [ 86%]
-...........                                                              [100%]
-82 passed, 1 skipped
+.............................................s.......................... [ 80%]
+..................                                                       [100%]
+89 passed, 1 skipped
 ```
 
 (Exact count updates with new tests; CI runs the same suite on push with `ruff check app tests`.)
@@ -201,3 +206,4 @@ This service runs on Render's free tier. The instance sleeps after ~15 minutes w
 Live deployment: use the wake command above + `/docs` and the documented endpoints. DB-invariant and p95 checks require `--db-url` to be the SAME database the target API uses, so they only apply when testing your own deployment.
 - In-process worker loops (dispatch jobs, offer timeouts, write-behind, sweeper, delay classifier) start automatically in the FastAPI lifespan; no separate worker dyno is required.
 - Redis is a speed layer: when Redis is down, the rider location endpoint fails loud with 503 `DEPENDENCY_UNAVAILABLE` (no silent Postgres fallback), dispatch falls back to Postgres `riders.last_*`, tracking degrades to status-only, and the offline sweeper marks stale riders offline. PostgreSQL remains the source of truth.
+- Rate limiter Redis errors fail open (allow the request and log a warning): availability over strictness.

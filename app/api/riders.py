@@ -8,6 +8,7 @@ from app.db import get_db
 from app.redis import get_client
 from app.schemas.riders import RiderLocationRequest
 from app.services.locations import ingest_location
+from app.services.rate_limit import allow_request
 
 router = APIRouter(tags=["riders"])
 
@@ -36,6 +37,8 @@ async def rider_location(
     actor_rider_id = user.claims.get("rid")
     if user.role == "rider" and str(actor_rider_id or "") != str(rider_id):
         raise _error(403, "RIDER_TOKEN_MISMATCH", "Rider token does not match rider id")
+
+    await allow_request("location", str(rider_id))
 
     try:
         client = get_client()

@@ -5,6 +5,7 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.security import decode_jwt
+from app.services.rate_limit import allow_request
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -42,6 +43,8 @@ async def get_current_user(
         raise _unauthorized()
     if not isinstance(name, str):
         name = ""
+
+    await allow_request("global", user_id)
 
     # Stateless JWT auth: signature/expiry/role are verified above. Skipping a
     # per-request DB user lookup keeps the free-tier worker responsive under load.

@@ -5,6 +5,7 @@ from app.core.deps import CurrentUser, require_role
 from app.db import get_db
 from app.schemas.support import SupportAnswer, SupportQuestion
 from app.services.ai_tools import Caller
+from app.services.rate_limit import allow_request
 from app.services.support import answer_question
 
 router = APIRouter(tags=["support"])
@@ -24,6 +25,7 @@ async def ask_support(
     user: CurrentUser = Depends(require_role("customer", "restaurant", "rider", "admin")),
     session: AsyncSession = Depends(get_db),
 ) -> SupportAnswer:
+    await allow_request("support", str(user.user_id))
     caller = Caller(
         user_id=str(user.user_id),
         role=user.role,
