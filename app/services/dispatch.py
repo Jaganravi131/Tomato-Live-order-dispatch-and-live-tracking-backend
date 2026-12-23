@@ -181,28 +181,63 @@ async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
                     Rider.capacity,
                     Rider.active_load,
                     pending_count.label("pending"),
+                    Rider.last_lat,
+                    Rider.last_lng,
                 ).where(Rider.id.in_(candidates))
             )
         ).all()
         by_id = {
-            str(rider_id): (int(capacity), int(active_load), int(pending or 0))
-            for rider_id, capacity, active_load, pending in rider_rows
+            str(rider_id): (
+                int(capacity),
+                int(active_load),
+                int(pending or 0),
+                last_lat,
+                last_lng,
+            )
+            for rider_id, capacity, active_load, pending, last_lat, last_lng in rider_rows
         }
-        pre_viable: list[tuple[str, int]] = []
+        pre_viable: list[tuple[str, int, int]] = []
         for rider_id in candidates:
             if rider_id in exclude:
                 continue
             data = by_id.get(str(rider_id))
             if data is None:
                 continue
-            capacity, active_load, pending = data
+            capacity, active_load, pending, _last_lat, _last_lng = data
             if active_load >= capacity:
                 continue
             if active_load + pending >= capacity:
                 continue
-            pre_viable.append((rider_id, capacity))
+            pre_viable.append((rider_id, capacity, active_load))
 
-        for rider_id, capacity in pre_viable:
+        if restaurant is not None:
+            from app.services.surge import compute_surge_multiplier, order_candidates_by_surge
+
+            active_loads = {rider_id: load for rider_id, _capacity, load in pre_viable}
+            _cell, multiplier = await compute_surge_multiplier(
+                session, restaurant, active_loads, redis
+            )
+            if pre_viable:
+                restaurant_lat = float(restaurant.lat)
+                restaurant_lng = float(restaurant.lng)
+                distances: dict[str, float] = {}
+                for rider_id, _capacity, _load in pre_viable:
+                    _cap, _load2, _pending, last_lat, last_lng = by_id[rider_id]
+                    if last_lat is not None and last_lng is not None:
+                        distances[rider_id] = haversine_m(
+                            float(last_lat), float(last_lng), restaurant_lat, restaurant_lng
+                        )
+                idle_ids = {rider_id for rider_id, _capacity, load in pre_viable if load == 0}
+                ordered_ids = order_candidates_by_surge(
+                    [rider_id for rider_id, _capacity, _load in pre_viable],
+                    distances,
+                    idle_ids,
+                    multiplier,
+                )
+                by_rider = {entry[0]: entry for entry in pre_viable}
+                pre_viable = [by_rider[rider_id] for rider_id in ordered_ids]
+
+        for rider_id, capacity, _active_load in pre_viable:
             if redis is not None:
                 try:
                     mirror = await redis.get(f"rider:{rider_id}:load")

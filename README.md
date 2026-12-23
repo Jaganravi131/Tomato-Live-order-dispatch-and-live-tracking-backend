@@ -82,7 +82,8 @@ Response shape is fixed: `{riders:[{id,token,capacity}], restaurants:[{id,token}
 | G1 | Concurrency/race test suite with DB invariants | ✅ Done | `tests/test_dispatch_race.py` (a, a2, b, c, d) |
 | G2 | Black-box HTTP simulator (`scripts/simulate.py`) | ✅ Done | `tests/test_simulator_smoke.py` |
 | S8a | Bonus: Redis token-bucket rate limiting (global/location/support) | ✅ Done | `tests/test_rate_limit.py` |
-| Bonus | Batching, surge-aware dispatch, token denylist, silent-rider re-dispatch | ⏳ Backlog | Not started; see SPEC §15 |
+| S8b | Bonus: surge-aware candidate ordering (geohash demand/idle ratio) | ✅ Done | `tests/test_surge.py` |
+| Bonus | Batching, token denylist, silent-rider re-dispatch | ⏳ Backlog | Not started; see SPEC §15 |
 
 ## AI usage log
 
@@ -137,9 +138,9 @@ Riders random-walk and ping, restaurants progress orders to READY, customers pay
 Local run (`pytest -q`):
 
 ```text
-.............................................s.......................... [ 80%]
-..................                                                       [100%]
-89 passed, 1 skipped
+.............................................s.......................... [ 75%]
+.......................                                                  [100%]
+94 passed, 1 skipped
 ```
 
 (Exact count updates with new tests; CI runs the same suite on push with `ruff check app tests`.)
