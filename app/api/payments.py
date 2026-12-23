@@ -50,8 +50,9 @@ def _signature(header: str | None, raw_body: bytes, secret: str) -> None:
     summary="Payment provider webhook",
     description=(
         "HMAC-SHA256 signed over `{t}.{raw_body}` with `X-Signature: t=...,v1=...`, "
-        "±300s window, idempotent per provider event id. Errors: 400 PAYMENT_SIGNATURE_INVALID, "
-        "400 PAYMENT_STALE_TIMESTAMP, 400 VALIDATION_ERROR, 404 NOT_FOUND, "
+        "±300s window, idempotent per provider event id. Amount must be an integer matching "
+        "the order total. Errors: 400 PAYMENT_SIGNATURE_INVALID, 400 PAYMENT_STALE_TIMESTAMP, "
+        "400 PAYMENT_AMOUNT_MISMATCH, 400 VALIDATION_ERROR, 404 NOT_FOUND, "
         "503 DEPENDENCY_UNAVAILABLE."
     ),
 )
@@ -80,10 +81,14 @@ async def payment_webhook(request: Request, session: AsyncSession = Depends(get_
         return {"received": True, "duplicate": True}
 
     if event_type != "payment.succeeded":
+        raw_amount = data.get("amount", 0)
+        ignored_amount = (
+            raw_amount if isinstance(raw_amount, int) and not isinstance(raw_amount, bool) else 0
+        )
         payment = Payment(
             order_id=None,
             provider_event_id=event_id,
-            amount=int(data.get("amount", 0)),
+            amount=ignored_amount,
             status="ignored",
             raw=body,
             received_at=datetime.now(UTC),
@@ -97,8 +102,38 @@ async def payment_webhook(request: Request, session: AsyncSession = Depends(get_
     if order is None:
         raise _error(404, "NOT_FOUND", "Order not found")
 
-    amount = int(data.get("amount", 0))
-    meta = {"amount_mismatch": amount != order.total} if amount != order.total else {}
+    raw_amount = data.get("amount")
+    if not isinstance(raw_amount, int) or isinstance(raw_amount, bool):
+        raise _error(
+            400,
+            "VALIDATION_ERROR",
+            "Payment amount must be an integer",
+            [{"field": "amount", "issue": "integer_required"}],
+        )
+    amount = raw_amount
+
+    if amount != order.total:
+        payment = Payment(
+            order_id=order.id,
+            provider_event_id=event_id,
+            amount=amount,
+            status="rejected",
+            raw=body,
+            received_at=datetime.now(UTC),
+        )
+        session.add(payment)
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            return {"received": True, "duplicate": True}
+        raise _error(
+            400,
+            "PAYMENT_AMOUNT_MISMATCH",
+            "Payment amount does not match order total",
+            [{"field": "amount", "expected": order.total, "received": amount}],
+        )
+
     payment = Payment(
         order_id=order.id,
         provider_event_id=event_id,
@@ -112,8 +147,6 @@ async def payment_webhook(request: Request, session: AsyncSession = Depends(get_
         session.add(payment)
         await session.flush()
         order.payment_status = "succeeded"
-        if not meta:
-            meta = {}
         session.add(
             OrderEvent(
                 order_id=order.id,
@@ -122,7 +155,7 @@ async def payment_webhook(request: Request, session: AsyncSession = Depends(get_
                 actor_role="admin",
                 actor_id="payment-provider",
                 at=datetime.now(UTC),
-                meta=meta,
+                meta={},
             )
         )
         await session.commit()

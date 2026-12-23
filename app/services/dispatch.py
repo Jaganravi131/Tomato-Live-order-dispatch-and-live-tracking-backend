@@ -14,6 +14,7 @@ from app.db import get_session_factory
 from app.models.auth import Restaurant, Rider
 from app.models.orders import Assignment, Job, Offer, Order
 from app.services.locations import resolve_session_maker
+from app.services.tracking import haversine_m
 
 logger = logging.getLogger("tomato.dispatch")
 RADII = (3, 6, 10)
@@ -140,6 +141,21 @@ async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
                 )
             )
         ).all()
+        if restaurant:
+            restaurant_lat = float(restaurant.lat)
+            restaurant_lng = float(restaurant.lng)
+            db_riders = sorted(
+                db_riders,
+                key=lambda rider: (
+                    haversine_m(
+                        float(rider.last_lat),
+                        float(rider.last_lng),
+                        restaurant_lat,
+                        restaurant_lng,
+                    ),
+                    str(rider.id),
+                ),
+            )
         candidates = [rider.id for rider in db_riders]
 
     # Filter DB capacity and pending offers in one query. DB is authoritative.

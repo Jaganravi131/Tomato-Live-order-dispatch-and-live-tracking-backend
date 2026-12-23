@@ -26,10 +26,29 @@ async def transition(
     # ── E27: READY→PICKED_UP requires an assigned rider ──────────────────────
     if from_status == "READY" and to_status == "PICKED_UP":
         if not order.assigned_rider_id:
-            raise _error(409, "ORDER_NOT_READY", "Order has no assigned rider; restaurant must assign a rider first")
+            raise _error(
+                409,
+                "ORDER_NOT_READY",
+                "Order has no assigned rider; restaurant must assign a rider first",
+            )
     # ── E47: PICKED_UP/DELIVERED only by assigned rider or admin ──────────────
-    if to_status in {"PICKED_UP", "DELIVERED"} and actor.role != "rider" and actor.role != "admin":
-        raise _error(403, "FORBIDDEN", f"{to_status} only available to the assigned rider or admin")
+    # Restaurant may mark READY→PICKED_UP for its own order (SPEC §6); it may
+    # never mark DELIVERED. Riders must match the order's assigned rider id.
+    if to_status in {"PICKED_UP", "DELIVERED"}:
+        if actor.role == "admin":
+            pass
+        elif actor.role == "restaurant" and to_status == "PICKED_UP":
+            pass
+        elif actor.role == "rider":
+            rider_id = actor.claims.get("rid") if hasattr(actor.claims, "get") else None
+            if not rider_id or str(order.assigned_rider_id or "") != str(rider_id):
+                raise _error(403, "FORBIDDEN", "Rider is not assigned to this order")
+        else:
+            raise _error(
+                403,
+                "FORBIDDEN",
+                f"{to_status} only available to the assigned rider, restaurant (pickup), or admin",
+            )
 
     allowed = {
         ("PLACED", "ACCEPTED"),
