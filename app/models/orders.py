@@ -23,6 +23,8 @@ class Order(Base):
     __tablename__ = "orders"
     __table_args__ = (
         UniqueConstraint("customer_id", "idempotency_key", name="uq_order_customer_idempotency"),
+        Index("ix_orders_status", "status"),
+        Index("ix_orders_assigned_rider_id", "assigned_rider_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -63,6 +65,7 @@ class Order(Base):
 
 class OrderEvent(Base):
     __tablename__ = "order_events"
+    __table_args__ = (Index("ix_order_events_order_id_at", "order_id", "at"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     order_id: Mapped[str] = mapped_column(ForeignKey("orders.id"), nullable=False, index=True)
@@ -76,6 +79,7 @@ class OrderEvent(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    __table_args__ = (Index("ix_jobs_status_run_at", "status", "run_at"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     type: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -125,6 +129,7 @@ class Offer(Base):
             postgresql_where=text("status = 'pending'"),
             sqlite_where=text("status = 'pending'"),
         ),
+        Index("ix_offers_rider_id_status", "rider_id", "status"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))

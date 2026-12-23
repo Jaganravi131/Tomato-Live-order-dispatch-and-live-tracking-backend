@@ -409,7 +409,7 @@ WEBHOOK_SECRET = whsec_aiopen_r2_test   (set on deployment; from env, never in r
 6. Resolve order by `data.order_id` → not found → 404 (logged).
 7. **Idempotency:** `INSERT payments(provider_event_id = body.id)` → unique violation → **200 `{received:true, duplicate:true}`**, *no side effects* ← **rejects double-processing**.
 8. Success path (one tx): `orders.payment_status='succeeded'` (if not already) + `order_events` row + insert payment row.
-9. `amount` stored; mismatch vs `orders.total` → still process (mock provider) but flag in `meta` for ops.
+9. `amount` stored; mismatch vs `orders.total` → reject 400 `PAYMENT_AMOUNT_MISMATCH` (payment row recorded as rejected, order stays unpaid); signed-but-malformed amount (non-int) → 400, never 500. (v0.5 amendment: strict correct-amount enforcement; mock-provider leniency dropped.)
 
 **Gate:** `PLACED → ACCEPTED` requires `payment_status='succeeded'` (§6) — “only accept the order after payment succeeds.”
 

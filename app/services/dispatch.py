@@ -372,14 +372,23 @@ async def run_job_once(
             job.status = "done"
             await session.commit()
             return True
-        except Exception:
+        except Exception as exc:
             await session.rollback()
             try:
                 async with session_maker() as failure_session:
                     failed = await failure_session.scalar(select(Job).where(Job.id == job_id))
                     if failed:
-                        failed.status = "failed"
-                        failed.last_error = "handler exception"
+                        attempts = int(failed.attempts or 0) + 1
+                        failed.attempts = attempts
+                        failed.last_error = f"handler exception: {exc}"[:500]
+                        failed.locked_at = None
+                        failed.locked_by = None
+                        if attempts >= 5:
+                            failed.status = "failed"
+                        else:
+                            failed.status = "pending"
+                            delay_seconds = min(60, 2**attempts)
+                            failed.run_at = datetime.now(UTC) + timedelta(seconds=delay_seconds)
                         await failure_session.commit()
             except Exception:
                 logger.exception("failed to record job failure")

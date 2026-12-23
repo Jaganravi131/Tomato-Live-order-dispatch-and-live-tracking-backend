@@ -132,8 +132,9 @@ Riders random-walk and ping, restaurants progress orders to READY, customers pay
 Local run (`pytest -q`):
 
 ```text
-........................................................................ [100%]
-62 passed, 1 skipped
+.............................................s.......................... [ 86%]
+...........                                                              [100%]
+82 passed, 1 skipped
 ```
 
 (Exact count updates with new tests; CI runs the same suite on push with `ruff check app tests`.)
@@ -199,4 +200,4 @@ This service runs on Render's free tier. The instance sleeps after ~15 minutes w
 
 Live deployment: use the wake command above + `/docs` and the documented endpoints. DB-invariant and p95 checks require `--db-url` to be the SAME database the target API uses, so they only apply when testing your own deployment.
 - In-process worker loops (dispatch jobs, offer timeouts, write-behind, sweeper, delay classifier) start automatically in the FastAPI lifespan; no separate worker dyno is required.
-- Redis is a speed layer: if it is momentarily unavailable, location writes degrade and dispatch/tracking fall back as documented in ARCHITECTURE.md. PostgreSQL remains the source of truth.
+- Redis is a speed layer: when Redis is down, the rider location endpoint fails loud with 503 `DEPENDENCY_UNAVAILABLE` (no silent Postgres fallback), dispatch falls back to Postgres `riders.last_*`, tracking degrades to status-only, and the offline sweeper marks stale riders offline. PostgreSQL remains the source of truth.

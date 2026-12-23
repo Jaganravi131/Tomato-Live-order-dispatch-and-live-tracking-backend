@@ -127,22 +127,61 @@ def test_missing_columns_helper_compiles_model_types_for_postgres():
     assert "information_schema" not in source
 
 
+V3_INDEXES = {
+    "ix_jobs_status_run_at",
+    "ix_offers_rider_id_status",
+    "ix_orders_status",
+    "ix_orders_assigned_rider_id",
+    "ix_order_events_order_id_at",
+}
+
+
+def test_v3_indexes_exist_after_fresh_upgrade(tmp_path):
+    db_file = tmp_path / "v3_indexes.db"
+    result = _run_alembic(f"sqlite+aiosqlite:///{db_file}")
+    assert result.returncode == 0, result.stderr
+
+    connection = sqlite3.connect(db_file)
+    indexes = {
+        row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='index'")
+    }
+    connection.close()
+    assert V3_INDEXES.issubset(indexes)
+
+
+def test_v3_indexes_revision_uses_create_index_if_not_exists():
+    source = open("alembic/versions/0005_worker_indexes.py", encoding="utf-8").read()
+    for name in V3_INDEXES:
+        assert f"CREATE INDEX IF NOT EXISTS {name}" in source
+
+
 @pytest.mark.skipif(
     not os.getenv("TEST_DATABASE_URL"),
     reason="TEST_DATABASE_URL is required for real PostgreSQL migration proof",
 )
 @pytest.mark.asyncio
 async def test_all_migrations_upgrade_on_real_postgresql():
+    from sqlalchemy import text
+
     url = os.environ["TEST_DATABASE_URL"]
+    engine_url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    result = _run_alembic(url, "0004_tracking_prep_minutes")
+    assert result.returncode == 0, result.stderr
+
+    engine = create_async_engine(engine_url)
+    try:
+        async with engine.begin() as connection:
+            for name in V3_INDEXES:
+                await connection.execute(text(f"DROP INDEX IF EXISTS {name}"))
+    finally:
+        await engine.dispose()
+
     result = _run_alembic(url)
     assert result.returncode == 0, result.stderr
 
-    engine_url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
     engine = create_async_engine(engine_url)
     try:
         async with engine.connect() as connection:
-            from sqlalchemy import text
-
             enums = set(
                 (
                     await connection.execute(
@@ -167,6 +206,18 @@ async def test_all_migrations_upgrade_on_real_postgresql():
             )
             assert "uq_assignment_active_order" in indexes
             assert "uq_offer_pending_order" in indexes
+
+            worker_indexes = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT indexname FROM pg_indexes "
+                            "WHERE tablename IN ('jobs', 'orders', 'offers', 'order_events')"
+                        )
+                    )
+                ).scalars()
+            )
+            assert V3_INDEXES.issubset(worker_indexes)
     finally:
         await engine.dispose()
 

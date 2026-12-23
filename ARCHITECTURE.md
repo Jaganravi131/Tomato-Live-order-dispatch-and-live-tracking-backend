@@ -71,7 +71,6 @@ payments         id UUID PK, order_id FK NULL, provider_event_id TEXT UNIQUE,
 jobs             id BIGSERIAL PK, type TEXT, payload JSONB, run_at TIMESTAMPTZ,
                  status ENUM(pending|done|failed), attempts INT DEFAULT 0,
                  locked_at, locked_by, last_error
-delay_classifications order_id PK FK, reason TEXT, basis JSONB, created_at
 ```
 
 Indexes: `orders(status)`, `orders(assigned_rider_id)`, `offers(rider_id, status)`, `jobs(status, run_at)`, `order_events(order_id, at)`. The two partial unique indexes (`uq_assignment_active_order`, `uq_offer_pending_order`) are modelled for both PostgreSQL and SQLite test runs.
@@ -150,6 +149,9 @@ Every status change goes through `transition()` in `app/services/state_machine.p
 - **Atomic counter vs `COUNT(*)` on every accept:** Accept uses `UPDATE riders SET active_load = active_load + 1 WHERE id = :id AND active_load < capacity` in the same transaction (O(1), rowcount decides under concurrency). `reconcile_rider_loads()` periodically heals drift to `COUNT(active assignments)`, and tests assert `active_load == COUNT(*)` after every race scenario. Counting on every accept would serialize more work on the hot path and make capacity checking harder to collapse into one conditional statement.
 - **SSE auth with `?token=`:** Browser `EventSource` cannot set headers, so the same JWT is accepted via header or query parameter with identical validation. Trade-off: query strings can appear in server logs; mitigated by short token TTL and a bonus-bucket upgrade path for short-lived stream tickets.
 - **SQLite test engine vs PostgreSQL CI:** Unit tests run fast on SQLite; concurrency/race tests use a file-backed SQLite database with one connection per session so conditional updates and partial unique indexes behave like the real DB. CI additionally runs Alembic migrations on a `postgres:16` service.
+- **Location endpoint requires Redis (fail loud, no DB fallback):** `POST /api/riders/{id}/location` writes the atomic Lua ping to Redis and returns 503 `DEPENDENCY_UNAVAILABLE` when Redis is down, instead of silently falling back to Postgres. The offline sweeper then marks stale riders offline, so clients see the failure immediately; dispatch can still use the Postgres `riders.last_*` fallback.
+- **C5 — accept-time conditional update is the capacity referee:** Offer-time capacity filters are advisory; under races, correctness comes from the conditional `UPDATE riders SET active_load = active_load + 1 WHERE id = :id AND active_load < capacity` inside `accept_offer`.
+- **C9 — write-behind dirty marker lag:** A rider ping adds the rider to `rider:dirty`; the periodic write-behind flush can lag one ping before Postgres `riders.last_*` reflects the latest position.
 
 ## Database migrations
 

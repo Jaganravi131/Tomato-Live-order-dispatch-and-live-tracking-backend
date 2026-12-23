@@ -1,3 +1,6 @@
+import uuid
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
@@ -7,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.deps import CurrentUser, require_role
 from app.db import get_db
 from app.models.auth import Restaurant, Rider, User
-from app.models.orders import Order
+from app.models.orders import Order, OrderEvent
 from app.schemas.orders import CreateOrderRequest, OrderResponse, StatusRequest
 from app.services.state_machine import transition
 
@@ -40,7 +43,7 @@ async def create_order(
         alias="Idempotency-Key",
         description="Client-generated unique key per order attempt.",
     ),
-    user: CurrentUser = Depends(require_role("customer", "admin")),
+    user: CurrentUser = Depends(require_role("customer")),
     session: AsyncSession = Depends(get_db),
 ):
     if idempotency_key is None or not idempotency_key.strip():
@@ -52,17 +55,7 @@ async def create_order(
     if restaurant is None:
         raise _error(404, "NOT_FOUND", "Restaurant not found")
 
-    if user.role == "admin":
-        customer_id = payload.model_extra.get("customer_id") if payload.model_extra else None
-        if not customer_id:
-            raise _error(
-                400,
-                "VALIDATION_ERROR",
-                "Admin order creation requires customer_id",
-                [{"field": "customer_id", "issue": "required"}],
-            )
-    else:
-        customer_id = user.user_id
+    customer_id = user.user_id
 
     candidate_payload = payload.model_dump()
     existing = await session.scalar(
@@ -85,7 +78,10 @@ async def create_order(
             headers={"Idempotent-Replayed": "true"},
         )
 
+    order_id = str(uuid.uuid4())
+    placed_at = datetime.now(UTC)
     order = Order(
+        id=order_id,
         customer_id=customer_id,
         restaurant_id=payload.restaurant_id,
         delivery_lat=payload.delivery_lat,
@@ -122,6 +118,18 @@ async def create_order(
             headers={"Idempotent-Replayed": "true"},
         )
 
+    session.add(
+        OrderEvent(
+            order_id=order.id,
+            from_status=None,
+            to_status="PLACED",
+            actor_role=user.role,
+            actor_id=user.user_id,
+            at=placed_at,
+            meta={},
+        )
+    )
+    await session.commit()
     await session.refresh(order)
     return OrderResponse.model_validate(order)
 

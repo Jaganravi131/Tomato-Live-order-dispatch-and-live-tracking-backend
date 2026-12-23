@@ -14,12 +14,14 @@ from app.services.ai_tools import (
     TOOL_SCHEMAS,
     Caller,
     ToolError,
+    authorize_order,
     execute_tool,
     get_order,
     get_order_eta,
     get_order_timeline,
     list_my_orders,
 )
+from app.services.delay import build_timeline, classify_timeline
 from app.services.groq import GroqUnavailable, chat_completion
 
 logger = logging.getLogger("tomato.support")
@@ -54,58 +56,84 @@ async def _run_tool(session: AsyncSession, caller: Caller, name: str, arguments:
         return {"error": exc.code, "message": exc.message}
 
 
-async def _fallback_answer(
-    session: AsyncSession, caller: Caller, order_id: str | None
-) -> tuple[str, list[str], str | None]:
-    if order_id:
-        try:
-            order = await get_order(session, caller, order_id)
-        except ToolError:
-            return (
-                "I could not find that order in your account, so I cannot answer from data.",
-                [],
-                None,
-            )
-        timeline = await get_order_timeline(session, caller, order_id)
-        eta = await get_order_eta(session, caller, order_id)
+WHY_LATE_TOKENS = (
+    "late",
+    "delay",
+    "delayed",
+    "slow",
+    "taking long",
+    "taking so long",
+    "so long",
+    "still not",
+)
 
-        events = timeline.get("events") or []
-        last_event = events[-1] if events else None
-        eta_payload = eta.get("eta") or {}
-        parts = [
-            f"Order {order['id']} is currently {order['status']}.",
-            f"Payment status is {order['payment_status']}.",
-            f"Order total is {order['total']} minor units.",
-        ]
-        if eta_payload:
-            parts.append(
-                f"Estimated arrival is {eta_payload.get('eta_seconds')} seconds away "
-                f"({eta_payload.get('phase')})."
-            )
-        if last_event:
-            parts.append(
-                f"Last status change was {last_event.get('from_status')} to "
-                f"{last_event.get('to_status')} at {last_event.get('at')}."
-            )
-        if order.get("delay_reason"):
-            parts.append(f"Recorded delay reason: {order['delay_reason']}.")
+
+def _is_why_late(question: str) -> bool:
+    lowered = question.lower()
+    return any(token in lowered for token in WHY_LATE_TOKENS)
+
+
+async def _fallback_answer(
+    session: AsyncSession, caller: Caller, order_id: str | None, question: str = ""
+) -> tuple[str, list[str], str | None]:
+    tools_used: list[str] = []
+    resolved_order_id = order_id
+    if not resolved_order_id:
+        listing = await list_my_orders(session, caller)
+        tools_used.append("list_my_orders")
+        orders = listing.get("orders") or []
+        if not orders:
+            return ("You have no orders on this account yet.", tools_used, None)
+        resolved_order_id = orders[0]["id"]
+
+    try:
+        order = await get_order(session, caller, resolved_order_id)
+    except ToolError:
         return (
-            " ".join(parts),
-            ["get_order", "get_order_timeline", "get_order_eta"],
-            order.get("delay_reason"),
+            "I could not find that order in your account, so I cannot answer from data.",
+            tools_used,
+            None,
+        )
+    timeline = await get_order_timeline(session, caller, resolved_order_id)
+    eta = await get_order_eta(session, caller, resolved_order_id)
+    tools_used.extend(["get_order", "get_order_timeline", "get_order_eta"])
+
+    events = timeline.get("events") or []
+    last_event = events[-1] if events else None
+    eta_payload = eta.get("eta") or {}
+    parts = [
+        f"Order {order['id']} is currently {order['status']}.",
+        f"Payment status is {order['payment_status']}.",
+        f"Order total is {order['total']} minor units.",
+    ]
+    if eta_payload:
+        parts.append(
+            f"Estimated arrival is {eta_payload.get('eta_seconds')} seconds away "
+            f"({eta_payload.get('phase')})."
+        )
+    if last_event:
+        parts.append(
+            f"Last status change was {last_event.get('from_status')} to "
+            f"{last_event.get('to_status')} at {last_event.get('at')}."
         )
 
-    listing = await list_my_orders(session, caller)
-    orders = listing.get("orders") or []
-    if not orders:
-        return ("You have no orders on this account yet.", ["list_my_orders"], None)
+    delay_reason: str | None
+    if _is_why_late(question):
+        try:
+            order_row = await authorize_order(session, caller, resolved_order_id)
+            timeline_data = await build_timeline(session, order_row)
+            rule_reason, _ = classify_timeline(timeline_data)
+        except Exception:
+            logger.exception("pre-delivery delay classification failed")
+            rule_reason = order.get("delay_reason") or "NONE"
+        parts.append(f"Delay classification: {rule_reason}.")
+        delay_reason = rule_reason
+    else:
+        if order.get("delay_reason"):
+            parts.append(f"Recorded delay reason: {order['delay_reason']}.")
+        delay_reason = order.get("delay_reason")
 
-    rendered = ", ".join(f"{item['id']} ({item['status']})" for item in orders)
-    return (
-        f"You have {len(orders)} order(s): {rendered}.",
-        ["list_my_orders"],
-        None,
-    )
+    return (" ".join(parts), tools_used, delay_reason)
 
 
 async def answer_question(
@@ -127,7 +155,7 @@ async def answer_question(
             tool_calls = message.get("tool_calls") or []
             if not tool_calls:
                 content = (message.get("content") or "").strip()
-                if content:
+                if content and tools_used:
                     delay_reason = await _delay_reason_for(session, caller, order_id)
                     return _response(content, tools_used, delay_reason)
                 break
@@ -158,7 +186,9 @@ async def answer_question(
     except Exception:
         logger.exception("support agent failed; using deterministic fallback")
 
-    answer, fallback_tools, delay_reason = await _fallback_answer(session, caller, order_id)
+    answer, fallback_tools, delay_reason = await _fallback_answer(
+        session, caller, order_id, question
+    )
     merged = list(dict.fromkeys(tools_used + fallback_tools))
     return _response(answer, merged, delay_reason)
 
