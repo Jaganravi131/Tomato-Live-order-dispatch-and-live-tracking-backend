@@ -14,7 +14,7 @@ from redis.exceptions import (
 from redis.exceptions import (
     TimeoutError as RedisTimeoutError,
 )
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import get_session_factory
@@ -275,6 +275,8 @@ async def sweeper(session_factory=None) -> int:
 
         from app.models.orders import Job, Offer, Order
 
+        handled_offer_ids: set[str] = set()
+        redispatched_order_ids: set[str] = set()
         for rider in riders:
             rider.status = "offline"
             pending_offers = (
@@ -283,21 +285,51 @@ async def sweeper(session_factory=None) -> int:
                 )
             ).all()
             for offer in pending_offers:
-                offer.status = "expired"
-                order = await session.scalar(select(Order).where(Order.id == offer.order_id))
-                if order and order.status == "READY" and order.assigned_rider_id is None:
-                    session.add(
-                        Job(
-                            type="dispatch",
-                            payload={
-                                "order_id": order.id,
-                                "radius_idx": 0,
-                                "exclude": [rider.id],
-                                "attempts": 0,
-                            },
-                            run_at=datetime.now(UTC),
-                        )
+                if offer.id in handled_offer_ids:
+                    continue
+                expire_result = await session.execute(
+                    update(Offer)
+                    .where(Offer.id == offer.id, Offer.status == "pending")
+                    .values(status="expired")
+                )
+                if expire_result.rowcount != 1:
+                    continue
+                handled_offer_ids.add(offer.id)
+                expired_batch = [offer]
+                if offer.batch_with is not None and offer.batch_with not in handled_offer_ids:
+                    sibling_result = await session.execute(
+                        update(Offer)
+                        .where(Offer.id == offer.batch_with, Offer.status == "pending")
+                        .values(status="expired")
                     )
+                    if sibling_result.rowcount == 1:
+                        sibling = await session.scalar(
+                            select(Offer).where(Offer.id == offer.batch_with)
+                        )
+                        if sibling is not None:
+                            handled_offer_ids.add(sibling.id)
+                            expired_batch.append(sibling)
+
+                for expired_offer in expired_batch:
+                    if expired_offer.order_id in redispatched_order_ids:
+                        continue
+                    order = await session.scalar(
+                        select(Order).where(Order.id == expired_offer.order_id)
+                    )
+                    if order and order.status == "READY" and order.assigned_rider_id is None:
+                        redispatched_order_ids.add(order.id)
+                        session.add(
+                            Job(
+                                type="dispatch",
+                                payload={
+                                    "order_id": order.id,
+                                    "radius_idx": 0,
+                                    "exclude": [rider.id],
+                                    "attempts": 0,
+                                },
+                                run_at=datetime.now(UTC),
+                            )
+                        )
         await session.commit()
 
         try:
