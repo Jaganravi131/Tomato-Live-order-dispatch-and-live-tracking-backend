@@ -195,6 +195,7 @@ async def run_simulation(
         first_offer_at: dict[str, float] = {}
         delivered: set[str] = set()
         all_order_ids: list[str] = []
+        own_order_ids: set[str] = set()
         stop = asyncio.Event()
         riders_ready = asyncio.Event()
         rider_ready_count = 0
@@ -243,6 +244,8 @@ async def run_simulation(
                 except (RuntimeError, httpx.HTTPError):
                     return
                 accepted_order_id = accepted.get("order_id", order_id)
+                if accepted_order_id not in own_order_ids:
+                    return
                 accepted_per_order[accepted_order_id] = (
                     accepted_per_order.get(accepted_order_id, 0) + 1
                 )
@@ -287,6 +290,8 @@ async def run_simulation(
                     if offers is not None:
                         for offer in offers:
                             order_id = offer["order_id"]
+                            if order_id not in own_order_ids:
+                                continue
                             if order_id not in first_offer_at:
                                 first_offer_at[order_id] = time.perf_counter()
                             offer_id = offer["offer_id"]
@@ -326,6 +331,7 @@ async def run_simulation(
                     headers={"Idempotency-Key": f"sim-{index}-{uuid.uuid4().hex}"},
                 )
                 all_order_ids.append(order["id"])
+                own_order_ids.add(order["id"])
                 await _pay(client, order, secret, "pay order")
                 await _post(
                     client,
