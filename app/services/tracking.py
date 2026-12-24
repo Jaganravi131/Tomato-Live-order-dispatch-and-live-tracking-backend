@@ -41,7 +41,12 @@ def eta_payload(
     now = datetime.now(UTC)
     prep_remaining = prep_remaining_seconds(created_at, prep_minutes, now)
 
-    if status in {"PLACED", "ACCEPTED", "READY"} and rider_position is None:
+    if status in {"DELIVERED", "CANCELLED"}:
+        phase = status.lower()
+        eta_seconds = 0
+        distance_m = 0.0
+        basis = "terminal state"
+    elif status in {"PLACED", "ACCEPTED", "READY"} and rider_position is None:
         phase = "no_rider"
         eta_seconds = prep_remaining + 180
         distance_m = 0.0
