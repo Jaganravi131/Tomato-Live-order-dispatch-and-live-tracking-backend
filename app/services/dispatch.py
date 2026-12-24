@@ -165,6 +165,18 @@ async def _find_batch_partner(
     return eligible[0][2]
 
 
+async def _publish_accepted_events(session: AsyncSession, order_ids: tuple[str, ...]) -> None:
+    from app.services.tracking import publish_status_and_eta
+
+    for order_id in order_ids:
+        try:
+            assigned_order = await session.scalar(select(Order).where(Order.id == order_id))
+            if assigned_order is not None:
+                await publish_status_and_eta(session, assigned_order, "rider")
+        except Exception:
+            pass
+
+
 async def _bump_rider_load_mirror(rider_id: str, amount: int) -> None:
     try:
         from app.redis import get_client
@@ -974,6 +986,7 @@ async def _accept_batched_offer(
     )
     await session.commit()
     await _bump_rider_load_mirror(rider_id, 2)
+    await _publish_accepted_events(session, (offer_order_id, sibling_order_id))
     return {
         "ok": True,
         "order_id": offer_order_id,
@@ -1047,8 +1060,10 @@ async def accept_offer(rider_id: str, offer_id: str, session_factory=None) -> di
             await session.rollback()
             raise DispatchConflict("CAPACITY_EXCEEDED", "Rider capacity exceeded")
 
-        session.add(Assignment(order_id=offer.order_id, rider_id=rider_id, status="active"))
+        order_id_accepted = offer.order_id
+        session.add(Assignment(order_id=order_id_accepted, rider_id=rider_id, status="active"))
         await session.commit()
         await _bump_rider_load_mirror(rider_id, 1)
+        await _publish_accepted_events(session, (order_id_accepted,))
 
-        return {"ok": True, "order_id": offer.order_id, "rider_id": rider_id}
+        return {"ok": True, "order_id": order_id_accepted, "rider_id": rider_id}

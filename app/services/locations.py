@@ -277,6 +277,7 @@ async def sweeper(session_factory=None) -> int:
 
         handled_offer_ids: set[str] = set()
         redispatched_order_ids: set[str] = set()
+        notified = False
         for rider in riders:
             rider.status = "offline"
             pending_offers = (
@@ -330,6 +331,9 @@ async def sweeper(session_factory=None) -> int:
                                 run_at=datetime.now(UTC),
                             )
                         )
+                        notified = True
+        if notified and session.bind is not None and session.bind.dialect.name == "postgresql":
+            await session.execute(text("SELECT pg_notify('dispatch_jobs', '')"))
         await session.commit()
 
         try:
