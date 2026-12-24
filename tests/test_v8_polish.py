@@ -79,3 +79,20 @@ def test_terminal_order_eta_is_zero():
         assert eta["eta_seconds"] == 0
         assert eta["distance_remaining_m"] == 0.0
         assert eta["basis"] == "terminal state"
+
+
+@pytest.mark.asyncio
+async def test_root_route_returns_200_with_landing_links():
+    app = create_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/")
+
+    assert response.status_code == 200
+    body = response.text
+    assert "Tomato Live" in body
+    assert "/docs" in body
+    assert "/health" in body
+    assert (
+        "https://github.com/Jaganravi131/Tomato-Live-order-dispatch-and-live-tracking-backend"
+        in body
+    )
