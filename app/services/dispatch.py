@@ -2,7 +2,8 @@ import asyncio
 import logging
 import time
 import uuid
-from contextlib import suppress
+import weakref
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException
@@ -20,8 +21,26 @@ from app.services.tracking import haversine_m
 logger = logging.getLogger("tomato.dispatch")
 RADII = (3, 6, 10)
 BACKOFF = (5, 15, 60)
+BATCH_MAX_DISTANCE_M = 1500.0
 WARN_INTERVAL_SECONDS = 60.0
 _warn_times: dict[str, float] = {}
+_sqlite_offer_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+@asynccontextmanager
+async def _sqlite_offer_guard(session: AsyncSession):
+    if session.bind is not None and session.bind.dialect.name == "sqlite":
+        loop = asyncio.get_running_loop()
+        lock = _sqlite_offer_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _sqlite_offer_locks[loop] = lock
+        async with lock:
+            yield
+    else:
+        yield
 
 
 def _warn_throttled(key: str, message: str, *args) -> None:
@@ -89,6 +108,85 @@ async def _claim_job(
 async def claim_one_job(session_maker, worker_id: str) -> Job | None:
     async with session_maker() as session:
         return await _claim_job(session, worker_id)
+
+
+async def _find_batch_partner(
+    session: AsyncSession, order: Order, restaurant: Restaurant
+) -> Order | None:
+    """Find one READY unassigned order awaiting dispatch whose restaurant is within 1.5 km.
+
+    Direction heuristic from SPEC §15.1 is deliberately simplified to
+    restaurant-to-restaurant haversine distance only. Only orders with a
+    pending dispatch job are eligible so failed/unscheduled READY rows
+    (such as orphan test-fixture orders) are never pulled into a batch.
+    """
+    pending_dispatch_jobs = (
+        await session.scalars(
+            select(Job.payload).where(Job.type == "dispatch", Job.status == "pending")
+        )
+    ).all()
+    queued_order_ids = {
+        str(item["order_id"])
+        for item in pending_dispatch_jobs
+        if isinstance(item, dict)
+        and item.get("order_id")
+        and str(item["order_id"]) != str(order.id)
+    }
+    if not queued_order_ids:
+        return None
+
+    pending_exists = (
+        select(Offer.id).where(Offer.order_id == Order.id, Offer.status == "pending").exists()
+    )
+    rows = (
+        await session.execute(
+            select(Order, Restaurant.lat, Restaurant.lng)
+            .join(Restaurant, Restaurant.id == Order.restaurant_id)
+            .where(
+                Order.id.in_(queued_order_ids),
+                Order.status == "READY",
+                Order.assigned_rider_id.is_(None),
+                ~pending_exists,
+            )
+        )
+    ).all()
+    if not rows:
+        return None
+    rest_lat = float(restaurant.lat)
+    rest_lng = float(restaurant.lng)
+    eligible: list[tuple[float, str, Order]] = []
+    for partner, partner_lat, partner_lng in rows:
+        distance = haversine_m(rest_lat, rest_lng, float(partner_lat), float(partner_lng))
+        if distance <= BATCH_MAX_DISTANCE_M:
+            eligible.append((distance, str(partner.id), partner))
+    if not eligible:
+        return None
+    eligible.sort(key=lambda item: (item[0], item[1]))
+    return eligible[0][2]
+
+
+async def _bump_rider_load_mirror(rider_id: str, amount: int) -> None:
+    try:
+        from app.redis import get_client
+
+        redis = get_client()
+        key = f"rider:{rider_id}:load"
+        if amount == 1:
+            await redis.incr(key)
+        else:
+            try:
+                await redis.incrby(key, amount)
+            except AttributeError:
+                for _ in range(amount):
+                    await redis.incr(key)
+    except Exception:
+        pass
+
+
+def _is_expired(expires_at: datetime, now_utc: datetime) -> bool:
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    return expires_at <= now_utc
 
 
 async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
@@ -253,49 +351,188 @@ async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
                 by_rider = {entry[0]: entry for entry in pre_viable}
                 pre_viable = [by_rider[rider_id] for rider_id in ordered_ids]
 
+        eligible_ids = [rider_id for rider_id, _capacity, _active_load in pre_viable]
         for rider_id, capacity, _active_load in pre_viable:
             if redis is not None:
                 try:
                     mirror = await redis.get(f"rider:{rider_id}:load")
                     if mirror is not None and int(mirror) >= capacity:
+                        eligible_ids.remove(rider_id)
                         continue
                 except Exception:
                     pass
             chosen = rider_id
             break
+    else:
+        eligible_ids = []
 
     if chosen is not None:
-        rider_id = chosen
-        expires_at = datetime.now(UTC) + timedelta(seconds=get_settings().offer_ttl_seconds)
-        offer = Offer(order_id=order.id, rider_id=rider_id, status="pending", expires_at=expires_at)
-        session.add(offer)
-        try:
-            await session.flush()
-            session.add(
-                Job(
-                    type="offer_timeout",
-                    payload={
-                        "offer_id": offer.id,
-                        "order_id": order.id,
-                        "rider_id": rider_id,
-                        "radius_idx": radius_idx,
-                        "exclude": exclude,
-                        "attempts": payload.get("attempts", 0),
-                        "first_attempt_at": payload.get("first_attempt_at"),
-                    },
-                    run_at=expires_at,
+        async with _sqlite_offer_guard(session):
+            # Re-check order state inside the offer guard in case another worker
+            # already paired this order into a batch while we waited.
+            existing_order_row = (
+                await session.execute(
+                    select(
+                        Order.status,
+                        Order.assigned_rider_id,
+                        pending_offer_exists.label("has_pending_offer"),
+                    ).where(Order.id == order.id)
                 )
-            )
-            await _notify_job(session)
-        except IntegrityError:
-            await session.rollback()
-            job.status = "done"
-            await session.commit()
-            return True
-        job.status = "done"
-        await session.commit()
-        logger.info("offer created: order=%s rider=%s", order_id, rider_id)
-        return True
+            ).first()
+            if (
+                existing_order_row is None
+                or existing_order_row[0] != "READY"
+                or existing_order_row[1] is not None
+                or bool(existing_order_row[2])
+            ):
+                job.status = "done"
+                await session.commit()
+                return True
+
+            is_pg = session.bind is not None and session.bind.dialect.name == "postgresql"
+            selected: tuple[str, int, int, int] | None = None
+            for candidate_id in eligible_ids:
+                rider_query = select(Rider.capacity, Rider.active_load).where(
+                    Rider.id == candidate_id
+                )
+                if is_pg:
+                    rider_query = rider_query.with_for_update()
+                rider_row = (await session.execute(rider_query)).first()
+                if rider_row is None:
+                    continue
+                cap = int(rider_row[0])
+                load = int(rider_row[1])
+                pending_now = int(
+                    (
+                        await session.scalar(
+                            select(func.count(Offer.id)).where(
+                                Offer.rider_id == candidate_id, Offer.status == "pending"
+                            )
+                        )
+                    )
+                    or 0
+                )
+                if load < cap and load + pending_now < cap:
+                    selected = (candidate_id, cap, load, pending_now)
+                    break
+
+            if selected is not None:
+                rider_id, rider_cap, rider_load, rider_pending = selected
+                expires_at = datetime.now(UTC) + timedelta(seconds=get_settings().offer_ttl_seconds)
+                can_batch = restaurant is not None and (rider_load + rider_pending + 2 <= rider_cap)
+                if can_batch and redis is not None:
+                    try:
+                        mirror = await redis.get(f"rider:{rider_id}:load")
+                        if mirror is not None and int(mirror) + 2 > rider_cap:
+                            can_batch = False
+                    except Exception:
+                        pass
+
+                if can_batch:
+                    partner = await _find_batch_partner(session, order, restaurant)
+                    if partner is not None:
+                        try:
+                            async with session.begin_nested():
+                                offer_a = Offer(
+                                    order_id=order.id,
+                                    rider_id=rider_id,
+                                    status="pending",
+                                    expires_at=expires_at,
+                                )
+                                offer_b = Offer(
+                                    order_id=partner.id,
+                                    rider_id=rider_id,
+                                    status="pending",
+                                    expires_at=expires_at,
+                                )
+                                session.add_all([offer_a, offer_b])
+                                await session.flush()
+                                offer_a.batch_with = offer_b.id
+                                offer_b.batch_with = offer_a.id
+                                await session.flush()
+                                now_iso = datetime.now(UTC).isoformat()
+                                session.add_all(
+                                    [
+                                        Job(
+                                            type="offer_timeout",
+                                            payload={
+                                                "offer_id": offer_a.id,
+                                                "order_id": order.id,
+                                                "rider_id": rider_id,
+                                                "radius_idx": radius_idx,
+                                                "exclude": exclude,
+                                                "attempts": payload.get("attempts", 0),
+                                                "first_attempt_at": payload.get("first_attempt_at"),
+                                            },
+                                            run_at=expires_at,
+                                        ),
+                                        Job(
+                                            type="offer_timeout",
+                                            payload={
+                                                "offer_id": offer_b.id,
+                                                "order_id": partner.id,
+                                                "rider_id": rider_id,
+                                                "radius_idx": 0,
+                                                "exclude": list(exclude),
+                                                "attempts": 0,
+                                                "first_attempt_at": now_iso,
+                                            },
+                                            run_at=expires_at,
+                                        ),
+                                    ]
+                                )
+                            await _notify_job(session)
+                            job.status = "done"
+                            await session.commit()
+                            logger.info(
+                                "batched offer created: orders=(%s,%s) rider=%s",
+                                order_id,
+                                partner.id,
+                                rider_id,
+                            )
+                            return True
+                        except IntegrityError:
+                            has_a = await session.scalar(
+                                select(Offer.id).where(
+                                    Offer.order_id == order.id, Offer.status == "pending"
+                                )
+                            )
+                            if has_a is not None:
+                                job.status = "done"
+                                await session.commit()
+                                return True
+
+                offer = Offer(
+                    order_id=order.id, rider_id=rider_id, status="pending", expires_at=expires_at
+                )
+                session.add(offer)
+                try:
+                    await session.flush()
+                    session.add(
+                        Job(
+                            type="offer_timeout",
+                            payload={
+                                "offer_id": offer.id,
+                                "order_id": order.id,
+                                "rider_id": rider_id,
+                                "radius_idx": radius_idx,
+                                "exclude": exclude,
+                                "attempts": payload.get("attempts", 0),
+                                "first_attempt_at": payload.get("first_attempt_at"),
+                            },
+                            run_at=expires_at,
+                        )
+                    )
+                    await _notify_job(session)
+                except IntegrityError:
+                    await session.rollback()
+                    job.status = "done"
+                    await session.commit()
+                    return True
+                job.status = "done"
+                await session.commit()
+                logger.info("offer created: order=%s rider=%s", order_id, rider_id)
+                return True
 
     attempts = int(payload.get("attempts", 0))
     payload["attempts"] = attempts + 1
@@ -363,19 +600,43 @@ async def handle_offer_timeout(job: Job, session: AsyncSession) -> bool:
         await session.commit()
         return True
 
-    order = await session.scalar(select(Order).where(Order.id == offer.order_id))
-    if order is not None and order.status == "READY" and order.assigned_rider_id is None:
-        excluded = [str(rider_id) for rider_id in payload.get("exclude", [])]
-        if str(offer.rider_id) not in excluded:
-            excluded.append(str(offer.rider_id))
-        dispatch_payload = {
-            "order_id": order.id,
-            "radius_idx": payload.get("radius_idx", 0),
-            "exclude": excluded,
-            "attempts": payload.get("attempts", 0),
-            "first_attempt_at": payload.get("first_attempt_at"),
-        }
-        session.add(Job(type="dispatch", payload=dispatch_payload, run_at=datetime.now(UTC)))
+    expired_offers = [offer]
+    if offer.batch_with is not None:
+        sibling_result = await session.execute(
+            update(Offer)
+            .where(
+                Offer.id == offer.batch_with,
+                Offer.status == "pending",
+                Offer.expires_at <= now,
+            )
+            .values(status="expired")
+        )
+        if sibling_result.rowcount == 1:
+            sibling = await session.scalar(select(Offer).where(Offer.id == offer.batch_with))
+            if sibling is not None:
+                expired_offers.append(sibling)
+
+    base_excluded = [str(rider_id) for rider_id in payload.get("exclude", [])]
+    notified = False
+    for index, expired_offer in enumerate(expired_offers):
+        order = await session.scalar(select(Order).where(Order.id == expired_offer.order_id))
+        if order is not None and order.status == "READY" and order.assigned_rider_id is None:
+            excluded = list(base_excluded)
+            if str(expired_offer.rider_id) not in excluded:
+                excluded.append(str(expired_offer.rider_id))
+            dispatch_payload = {
+                "order_id": order.id,
+                "radius_idx": payload.get("radius_idx", 0) if index == 0 else 0,
+                "exclude": excluded,
+                "attempts": payload.get("attempts", 0) if index == 0 else 0,
+                "first_attempt_at": (
+                    payload.get("first_attempt_at") if index == 0 else datetime.now(UTC).isoformat()
+                ),
+            }
+            session.add(Job(type="dispatch", payload=dispatch_payload, run_at=datetime.now(UTC)))
+            notified = True
+
+    if notified:
         await _notify_job(session)
 
     job.status = "done"
@@ -613,6 +874,114 @@ def _database_now(session: AsyncSession) -> datetime:
     return now
 
 
+async def _batch_already_accepted(
+    session: AsyncSession, offer: Offer, sibling: Offer, rider_id: str
+) -> dict | None:
+    if (
+        offer.status != "accepted"
+        or sibling.status != "accepted"
+        or offer.rider_id != rider_id
+        or sibling.rider_id != rider_id
+        or sibling.batch_with != offer.id
+    ):
+        return None
+    order = await session.scalar(select(Order).where(Order.id == offer.order_id))
+    if order is None or order.status != "READY" or order.assigned_rider_id != rider_id:
+        return None
+    return {
+        "ok": True,
+        "order_id": offer.order_id,
+        "rider_id": rider_id,
+        "order_ids": [offer.order_id, sibling.order_id],
+    }
+
+
+async def _accept_batched_offer(
+    session: AsyncSession, offer: Offer, rider_id: str, now: datetime
+) -> dict:
+    offer_id = offer.id
+    offer_order_id = offer.order_id
+    sibling_id = offer.batch_with
+    sibling = await session.scalar(select(Offer).where(Offer.id == sibling_id))
+    if sibling is None or sibling.rider_id != rider_id:
+        raise DispatchConflict("OFFER_NOT_PENDING", "Offer is not pending")
+    sibling_order_id = sibling.order_id
+
+    already = await _batch_already_accepted(session, offer, sibling, rider_id)
+    if already is not None:
+        return already
+
+    now_utc = datetime.now(UTC)
+    if _is_expired(offer.expires_at, now_utc) or _is_expired(sibling.expires_at, now_utc):
+        raise DispatchConflict("OFFER_EXPIRED", "Offer has expired")
+
+    offer_ids = sorted([offer_id, sibling_id])
+    result = await session.execute(
+        update(Offer)
+        .where(
+            Offer.id.in_(offer_ids),
+            Offer.rider_id == rider_id,
+            Offer.status == "pending",
+            Offer.expires_at > now,
+        )
+        .values(status="accepted", accepted_at=now)
+    )
+    if result.rowcount != 2:
+        await session.rollback()
+        current_offer = await session.scalar(select(Offer).where(Offer.id == offer_id))
+        current_sibling = await session.scalar(select(Offer).where(Offer.id == sibling_id))
+        if current_offer is not None and current_sibling is not None:
+            already = await _batch_already_accepted(
+                session, current_offer, current_sibling, rider_id
+            )
+            if already is not None:
+                return already
+            check_now = datetime.now(UTC)
+            if _is_expired(current_offer.expires_at, check_now) or _is_expired(
+                current_sibling.expires_at, check_now
+            ):
+                raise DispatchConflict("OFFER_EXPIRED", "Offer has expired")
+        raise DispatchConflict("OFFER_NOT_PENDING", "Offer is not pending")
+
+    order_ids = sorted([offer_order_id, sibling_order_id])
+    order_result = await session.execute(
+        update(Order)
+        .where(
+            Order.id.in_(order_ids),
+            Order.status == "READY",
+            Order.assigned_rider_id.is_(None),
+        )
+        .values(assigned_rider_id=rider_id, updated_at=now)
+    )
+    if order_result.rowcount != 2:
+        await session.rollback()
+        raise DispatchConflict("ORDER_ALREADY_ASSIGNED", "Order is already assigned")
+
+    rider_result = await session.execute(
+        update(Rider)
+        .where(Rider.id == rider_id, Rider.active_load + 2 <= Rider.capacity)
+        .values(active_load=Rider.active_load + 2, status="online")
+    )
+    if rider_result.rowcount != 1:
+        await session.rollback()
+        raise DispatchConflict("CAPACITY_EXCEEDED", "Rider capacity exceeded")
+
+    session.add_all(
+        [
+            Assignment(order_id=offer_order_id, rider_id=rider_id, status="active"),
+            Assignment(order_id=sibling_order_id, rider_id=rider_id, status="active"),
+        ]
+    )
+    await session.commit()
+    await _bump_rider_load_mirror(rider_id, 2)
+    return {
+        "ok": True,
+        "order_id": offer_order_id,
+        "rider_id": rider_id,
+        "order_ids": [offer_order_id, sibling_order_id],
+    }
+
+
 async def accept_offer(rider_id: str, offer_id: str, session_factory=None) -> dict:
     factory = session_factory or get_session_factory
     session_maker = resolve_session_maker(factory)
@@ -625,10 +994,10 @@ async def accept_offer(rider_id: str, offer_id: str, session_factory=None) -> di
         if offer.rider_id != rider_id:
             raise DispatchConflict("OFFER_NOT_PENDING", "Offer belongs to another rider")
 
-        expires_at = offer.expires_at
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=UTC)
-        if expires_at <= datetime.now(UTC):
+        if offer.batch_with is not None:
+            return await _accept_batched_offer(session, offer, rider_id, now)
+
+        if _is_expired(offer.expires_at, datetime.now(UTC)):
             # Expiry is owned by the offer_timeout job; a late accept must not
             # steal that side effect or the order could lose its re-dispatch.
             raise DispatchConflict("OFFER_EXPIRED", "Offer has expired")
@@ -647,10 +1016,7 @@ async def accept_offer(rider_id: str, offer_id: str, session_factory=None) -> di
             await session.rollback()
             current = await session.scalar(select(Offer).where(Offer.id == offer_id))
             current_expires = current.expires_at if current else None
-            if current_expires is not None:
-                if current_expires.tzinfo is None:
-                    current_expires = current_expires.replace(tzinfo=UTC)
-            if current_expires is not None and current_expires <= datetime.now(UTC):
+            if current_expires is not None and _is_expired(current_expires, datetime.now(UTC)):
                 raise DispatchConflict("OFFER_EXPIRED", "Offer has expired")
             raise DispatchConflict("OFFER_NOT_PENDING", "Offer is not pending")
 
@@ -683,13 +1049,6 @@ async def accept_offer(rider_id: str, offer_id: str, session_factory=None) -> di
 
         session.add(Assignment(order_id=offer.order_id, rider_id=rider_id, status="active"))
         await session.commit()
-
-        try:
-            from app.redis import get_client
-
-            redis = get_client()
-            await redis.incr(f"rider:{rider_id}:load")
-        except Exception:
-            pass
+        await _bump_rider_load_mirror(rider_id, 1)
 
         return {"ok": True, "order_id": offer.order_id, "rider_id": rider_id}

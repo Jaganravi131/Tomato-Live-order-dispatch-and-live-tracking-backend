@@ -143,6 +143,9 @@ class Offer(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    batch_with: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("offers.id"), nullable=True
+    )
 
 
 class Payment(Base):

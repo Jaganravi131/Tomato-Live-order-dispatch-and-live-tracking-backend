@@ -218,6 +218,18 @@ async def test_all_migrations_upgrade_on_real_postgresql():
                 ).scalars()
             )
             assert V3_INDEXES.issubset(worker_indexes)
+
+            offer_columns = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_name = 'offers'"
+                        )
+                    )
+                ).scalars()
+            )
+            assert "batch_with" in offer_columns
     finally:
         await engine.dispose()
 
@@ -244,3 +256,50 @@ def test_enum_repair_revision_uses_model_types_and_rider_status_cast():
     assert "USING status::rider_status" in source
     assert "column.type.compile(dialect=dialect)" in source
     assert "RIDER_HELPER_COLUMNS" in source
+
+
+def _run_alembic_downgrade(database_url: str, target: str) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["DATABASE_URL"] = database_url
+    return subprocess.run(
+        [sys.executable, "-m", "alembic", "downgrade", target],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_offer_batch_with_migration_upgrade_downgrade_sqlite(tmp_path):
+    db_file = tmp_path / "batch_with.db"
+    url = f"sqlite+aiosqlite:///{db_file}"
+
+    assert _run_alembic(url, "head").returncode == 0
+    connection = sqlite3.connect(db_file)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(offers)")}
+    indexes = {
+        row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='index'")
+    }
+    connection.close()
+    assert "batch_with" in columns
+    assert "uq_offer_pending_order" in indexes
+    assert "ix_offers_rider_id_status" in indexes
+
+    down = _run_alembic_downgrade(url, "0005_worker_indexes")
+    assert down.returncode == 0, down.stderr
+    connection = sqlite3.connect(db_file)
+    columns_after_down = {row[1] for row in connection.execute("PRAGMA table_info(offers)")}
+    indexes_after_down = {
+        row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='index'")
+    }
+    connection.close()
+    assert "batch_with" not in columns_after_down
+    assert "uq_offer_pending_order" in indexes_after_down
+    assert "ix_offers_rider_id_status" in indexes_after_down
+
+    reup = _run_alembic(url, "head")
+    assert reup.returncode == 0, reup.stderr
+    connection = sqlite3.connect(db_file)
+    columns_reup = {row[1] for row in connection.execute("PRAGMA table_info(offers)")}
+    connection.close()
+    assert "batch_with" in columns_reup
