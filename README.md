@@ -52,7 +52,7 @@ python -m pytest -q
 | `RATE_LIMIT_GLOBAL` | no | `1200` | Global tokens per minute per authenticated JWT subject |
 | `RATE_LIMIT_LOCATION` | no | `120` | Location ping tokens per minute per rider id |
 | `RATE_LIMIT_SUPPORT` | no | `30` | Support ask tokens per minute per JWT subject |
-| `ADMIN_EMAIL` | yes for deploy | — | Seeded admin login email (created/updated at startup) |
+| `ADMIN_EMAIL` | yes for deploy | — | Seeded admin login email (created at startup if missing; not updated on restart) |
 | `ADMIN_PASSWORD` | yes for deploy | — | Seeded admin password |
 | `PORT` | no | `8000` | Local listen port |
 
@@ -189,7 +189,7 @@ ASSERT DB all orders DELIVERED: PASS (0)
 RESULT: PASS
 ```
 
-## Deployment note
+## Deployment notes
 
 Render web service (one deployable):
 
@@ -197,11 +197,7 @@ Render web service (one deployable):
 - Start: `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`
 - Health check path: `/health`
 - Set all required env vars from the table above; keep `EVAL_ENABLED=true` for the evaluation window and `WEBHOOK_SECRET=whsec_aiopen_r2_test`.
-- Free-tier keep-alive: point an external cron (for example cron-job.org) at `/health` every 10 minutes until 31 Jan 2027.
-
-## Deployment notes
-
-This service runs on Render's free tier. The instance sleeps after ~15 minutes without traffic; a keep-alive cron pings `/health` every 10 minutes. If you receive a 502, the instance is waking up — wait ~60 seconds and retry, or wake it explicitly:
+- Free-tier keep-alive: the instance sleeps after ~15 minutes without traffic; an external cron (for example cron-job.org) pings `/health` every 10 minutes until 31 Jan 2027. If you receive a 502, the instance is waking up — wait ~60 seconds and retry, or wake it explicitly:
 
 **PowerShell (Windows):**
 `1..6 | ForEach-Object { try { Invoke-WebRequest -Uri https://tomato-live-api-6e68.onrender.com/health -UseBasicParsing | Out-Null; break } catch { Start-Sleep 15 } }; "service awake"`

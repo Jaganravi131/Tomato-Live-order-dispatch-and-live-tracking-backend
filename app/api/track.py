@@ -96,6 +96,10 @@ async def track_order(
         if bind is not None
         else get_session_factory()
     )
+    snapshot = await build_tracking_snapshot(session, order)
+    # Release the DB connection before opening the long-lived SSE stream so
+    # concurrent viewers never pin connections from the shared pool.
+    await session.close()
 
     async def stream():
         pubsub = None
@@ -118,7 +122,6 @@ async def track_order(
                 redis_warned = True
 
             yield "retry: 3000\n\n"
-            snapshot = await build_tracking_snapshot(session, order)
             yield f"event: snapshot\ndata: {json.dumps(snapshot, separators=(',', ':'))}\n\n"
 
             last_status = snapshot["order"]["status"]
