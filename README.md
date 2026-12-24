@@ -92,6 +92,16 @@ Response shape is fixed: `{riders:[{id,token,capacity}], restaurants:[{id,token}
 
 ## AI usage log
 
+I defined the requirements and made all system-design decisions
+(the ADR log D1–D13), with AI used to draft the spec and challenge
+gaps. Code was written by AI coding agents (OpenCode and Arena
+Agent Mode) under slice-locked prompts from that spec. I verified
+each slice myself — running the full test suite, the load
+simulator, and manual API checks — and approved every change before
+merge. All deployment, environment configuration, and operations
+were done manually by me.
+
+
 - **Coding assistant:** OpenCode with the DeepSeek V4.1 Flash (free) model was used throughout slices S1–S7 as a pair-programmer for code generation, test scaffolding, debugging, and documentation drafts.
 - **Runtime product AI:** Groq `llama-3.3-70b-versatile` (temperature 0.2) for the `POST /api/support/ask` tool-calling loop and delay-reason classification confirmation. The deterministic fallback runs the same scoped tools and template renderer when Groq is unavailable, so M7 never depends on model availability.
 - **Verified by hand:**
