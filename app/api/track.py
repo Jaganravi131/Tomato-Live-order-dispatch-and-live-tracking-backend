@@ -138,7 +138,7 @@ async def track_order(
                 else None
             )
             last_poll = time.monotonic()
-            heartbeat_interval = HEARTBEAT_INTERVAL_SECONDS
+            last_heartbeat = time.monotonic()
             while True:
                 if not polling:
                     try:
@@ -174,6 +174,8 @@ async def track_order(
                             yield f"event: {payload['event']}\ndata: {json.dumps(payload['data'], separators=(',', ':'))}\n\n"
                         except (json.JSONDecodeError, KeyError, TypeError):
                             continue
+                    if not polling:
+                        await asyncio.sleep(0.05)
                 else:
                     now_mono = time.monotonic()
                     if now_mono - last_poll >= POLL_INTERVAL_SECONDS:
@@ -260,10 +262,10 @@ async def track_order(
                             yield f"event: {event_name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
                     await asyncio.sleep(1.0)
 
-                heartbeat_interval -= 1.0
-                if heartbeat_interval <= 0:
+                now_hb = time.monotonic()
+                if now_hb - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
+                    last_heartbeat = now_hb
                     yield ": ping\n\n"
-                    heartbeat_interval = HEARTBEAT_INTERVAL_SECONDS
         finally:
             if pubsub is not None:
                 try:
