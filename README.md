@@ -1,6 +1,10 @@
 # Tomato Live — Order Dispatch & Live Tracking Backend
 
-One-deployable backend for food delivery dispatch: FastAPI + PostgreSQL + Redis + SSE, with a Postgres-backed job worker, race-safe dispatch, signed payment webhooks, live tracking/ETA, and a grounded AI support agent.
+Tomato Live is a one-deployable backend for food delivery dispatch and live order tracking.
+It runs on FastAPI, PostgreSQL (source of truth), Redis (GEO index, pub/sub, and rate limiting), and SSE.
+An in-process Postgres-backed job worker handles race-safe dispatch, 30s offer timeouts, and atomic rider capacity checks.
+Order transitions are enforced by a state machine with idempotent creation and HMAC-SHA256 signed payment webhooks.
+It also streams live tracking with deterministic ETAs over SSE and provides a grounded AI support agent with delay classification.
 
 - API docs: `/docs` (Swagger UI), raw spec: `/api/openapi.json`
 - Health check: `GET /health`
