@@ -1,4 +1,5 @@
 import logging
+import time
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,6 +8,18 @@ from app.models.auth import Restaurant
 from app.models.orders import Order
 
 logger = logging.getLogger("tomato.surge")
+WARN_INTERVAL_SECONDS = 60.0
+_warn_time: float | None = None
+
+
+def _warn_throttled(message: str, *args) -> None:
+    global _warn_time
+    now = time.monotonic()
+    if _warn_time is not None and now - _warn_time < WARN_INTERVAL_SECONDS:
+        return
+    _warn_time = now
+    logger.warning(message, *args)
+
 
 GEOHASH_BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz"
 SURGE_PRECISION = 5
@@ -93,5 +106,5 @@ async def compute_surge_multiplier(
         try:
             await redis.setex(f"surge:{cell}", SURGE_TTL_SECONDS, multiplier)
         except Exception:
-            logger.warning("failed to write surge key for cell=%s", cell)
+            _warn_throttled("failed to write surge key for cell=%s", cell)
     return cell, multiplier

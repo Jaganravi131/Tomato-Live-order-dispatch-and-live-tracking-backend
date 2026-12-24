@@ -24,8 +24,9 @@ def _error(status_code: int, code: str, message: str, details=None) -> HTTPExcep
     summary="Ingest a rider location ping",
     description=(
         "Writes one atomic Redis ping (GEO + last-seen + alive TTL) and fans out tracking events. "
+        "If Redis is unavailable, falls back to a direct Postgres rider position update. "
         "Errors: 401 UNAUTHORIZED, 403 RIDER_TOKEN_MISMATCH, 422 VALIDATION_ERROR, "
-        "503 DEPENDENCY_UNAVAILABLE when Redis is down."
+        "503 DEPENDENCY_UNAVAILABLE when Redis and Postgres fallback both fail."
     ),
 )
 async def rider_location(

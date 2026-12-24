@@ -87,6 +87,7 @@ Response shape is fixed: `{riders:[{id,token,capacity}], restaurants:[{id,token}
 | G2 | Black-box HTTP simulator (`scripts/simulate.py`) | ✅ Done | `tests/test_simulator_smoke.py` |
 | S8a | Bonus: Redis token-bucket rate limiting (global/location/support) | ✅ Done | `tests/test_rate_limit.py` |
 | S8b | Bonus: surge-aware candidate ordering (geohash demand/idle ratio) | ✅ Done | `tests/test_surge.py` |
+| V4 | Redis-optional degraded mode (Postgres fallback for location, sweeper, SSE polling, throttled logs) | ✅ Done | `tests/test_v4_degraded.py` |
 | Bonus | Batching, token denylist, silent-rider re-dispatch | ⏳ Backlog | Not started; see SPEC §15 |
 
 ## AI usage log
@@ -144,7 +145,7 @@ Local run (`pytest -q`):
 ```text
 .............................................s.......................... [ 75%]
 .......................                                                  [100%]
-94 passed, 1 skipped
+100 passed, 1 skipped
 ```
 
 (Exact count updates with new tests; CI runs the same suite on push with `ruff check app tests`.)
@@ -210,5 +211,5 @@ This service runs on Render's free tier. The instance sleeps after ~15 minutes w
 
 Live deployment: use the wake command above + `/docs` and the documented endpoints. DB-invariant and p95 checks require `--db-url` to be the SAME database the target API uses, so they only apply when testing your own deployment.
 - In-process worker loops (dispatch jobs, offer timeouts, write-behind, sweeper, delay classifier) start automatically in the FastAPI lifespan; no separate worker dyno is required.
-- Redis is a speed layer: when Redis is down, the rider location endpoint fails loud with 503 `DEPENDENCY_UNAVAILABLE` (no silent Postgres fallback), dispatch falls back to Postgres `riders.last_*`, tracking degrades to status-only, and the offline sweeper marks stale riders offline. PostgreSQL remains the source of truth.
+- Redis is a speed layer: when Redis is down or quota-exhausted, rider location pings fall back to a direct Postgres `riders` update (still 200), dispatch uses Postgres `riders.last_*`, tracking polls Postgres every 3s with the same SSE events, the offline sweeper still marks stale riders offline, and write-behind/sweeper warnings are throttled to one line per 60s. PostgreSQL remains the source of truth.
 - Rate limiter Redis errors fail open (allow the request and log a warning): availability over strictness.

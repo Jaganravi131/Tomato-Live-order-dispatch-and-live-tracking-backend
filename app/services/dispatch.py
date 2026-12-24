@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 import uuid
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -19,6 +20,17 @@ from app.services.tracking import haversine_m
 logger = logging.getLogger("tomato.dispatch")
 RADII = (3, 6, 10)
 BACKOFF = (5, 15, 60)
+WARN_INTERVAL_SECONDS = 60.0
+_warn_times: dict[str, float] = {}
+
+
+def _warn_throttled(key: str, message: str, *args) -> None:
+    now = time.monotonic()
+    last = _warn_times.get(key)
+    if last is not None and now - last < WARN_INTERVAL_SECONDS:
+        return
+    _warn_times[key] = now
+    logger.warning(message, *args)
 
 
 class DispatchConflict(Exception):
@@ -126,8 +138,12 @@ async def handle_dispatch(job: Job, session: AsyncSession) -> bool:
                     exclude=exclude,
                 )
             ]
-        except Exception:
-            logger.exception("redis dispatch lookup failed; using Postgres fallback")
+        except Exception as exc:
+            _warn_throttled(
+                "geo_fallback",
+                "redis dispatch lookup failed; using Postgres fallback: %s",
+                exc,
+            )
 
     if not candidates:
         cutoff = datetime.now(UTC) - timedelta(seconds=60)
