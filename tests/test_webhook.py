@@ -13,7 +13,7 @@ from app.models.auth import Restaurant, User
 from app.models.orders import Order, Payment
 
 
-def signed_body(secret: str, timestamp: int, body: dict) -> tuple[bytes, str]:
+def signed_body(secret: str, timestamp: int, body: object) -> tuple[bytes, str]:
     raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
     signature = hmac.new(
         secret.encode("utf-8"), str(timestamp).encode("ascii") + b"." + raw, hashlib.sha256
@@ -110,3 +110,28 @@ async def test_webhook_valid_forged_stale_duplicate(test_db, monkeypatch):
         stored_order = await session.scalar(select(Order).where(Order.id == order_id))
         assert payment_count == 1
         assert stored_order.payment_status == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_webhook_rejects_non_object_json(test_db, monkeypatch):
+    monkeypatch.setenv("WEBHOOK_SECRET", "whsec_aiopen_r2_test")
+    get_settings.cache_clear()
+
+    app = create_app()
+
+    async def override_db():
+        async with test_db() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_db
+    raw, signature = signed_body("whsec_aiopen_r2_test", int(time.time()), [])
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/payments/webhook", content=raw, headers={"X-Signature": signature}
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"

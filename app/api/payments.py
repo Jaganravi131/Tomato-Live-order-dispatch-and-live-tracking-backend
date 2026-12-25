@@ -68,6 +68,9 @@ async def payment_webhook(request: Request, session: AsyncSession = Depends(get_
     except json.JSONDecodeError:
         raise _error(400, "VALIDATION_ERROR", "Malformed webhook JSON")
 
+    if not isinstance(body, dict):
+        raise _error(400, "VALIDATION_ERROR", "Webhook body must be a JSON object")
+
     event_id = body.get("id")
     event_type = body.get("type")
     data = body.get("data")
