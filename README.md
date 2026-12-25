@@ -101,8 +101,7 @@ simulator, and manual API checks — and approved every change before
 merge. All deployment, environment configuration, and operations
 were done manually by me.
 
-
-- **Coding assistant:** OpenCode with the DeepSeek V4.1 Flash (free) model was used throughout slices S1–S7 as a pair-programmer for code generation and final edits and modification with llmarena Agent mode for test scaffolding, debugging, and documentation drafts.
+- **Coding assistant:** OpenCode with the DeepSeek V4.1 Flash (free) model was used throughout slices S1–S7 as a pair-programmer for code generation, test scaffolding, debugging, and documentation drafts.
 - **Runtime product AI:** Groq `llama-3.3-70b-versatile` (temperature 0.2) for the `POST /api/support/ask` tool-calling loop and delay-reason classification confirmation. The deterministic fallback runs the same scoped tools and template renderer when Groq is unavailable, so M7 never depends on model availability.
 - **Verified by hand:**
   - Every code change was reviewed and exercised through local `pytest`, `ruff check`, and `ruff format --check`.
@@ -111,7 +110,7 @@ were done manually by me.
   - No secrets were generated or committed by AI; `.env.example` lists names only.
   - The simulator was smoke-tested against the in-process ASGI app (`tests/test_simulator_smoke.py`).
 
-For the later bonus and hardening rounds (S8a–S8c and V1–V7), I used AI coding assistants to draft code, migrations, regression tests, and documentation updates covering Redis token-bucket rate limiting, surge-aware candidate ordering, batched offers (`batch_with`), payment and eval fixes, retry/index hardening, Redis-optional degraded mode, SSE session release and monotonic heartbeat fixes, and the simulator foreign-order guard. I reviewed every diff under strict scope guards, required prove-fail-first tests for bug fixes, and gated every pull request on local `pytest`/`ruff` checks and GitHub CI (including the PostgreSQL migration job). All live verification, deployment decisions, and final sign-off remained mine, and every line ships with my review.
+For the later bonus and hardening rounds (S8a–S8c and V1–V8), I used AI coding agents (including Arena Agent Mode) to draft code, migrations, regression tests, and documentation updates covering Redis token-bucket rate limiting, surge-aware candidate ordering, batched offers (`batch_with`), payment and eval fixes, retry/index hardening, Redis-optional degraded mode, SSE session release and monotonic heartbeat fixes, the simulator foreign-order guard, and the V8 polish items (idempotent-replay 201 parity, terminal-state ETA, README updates, and the root landing page). I reviewed every diff under strict scope guards, required prove-fail-first tests for bug fixes, and gated every pull request on local `pytest`/`ruff` checks and GitHub CI (including the PostgreSQL migration job). All live verification, deployment decisions, and final sign-off remained mine, and every line ships with my review.
 
 ## SSE usage examples
 
@@ -146,23 +145,15 @@ python scripts/simulate.py --base http://localhost:8000 --orders 200 --riders 10
 
 (all assertions including p95 are enforced here, because `--db-url` gives DB timestamps via SPEC §8.1)
 
-**Live deployment:** use the wake command above + `/docs` and the documented endpoints. DB-invariant and p95 checks require `--db-url` to be the SAME database the target API uses, so they only apply when testing your own deployment.
+**Live deployment:** use the wake commands in Deployment notes below + `/docs` and the documented endpoints. DB-invariant and p95 checks require `--db-url` to be the SAME database the target API uses, so they only apply when testing your own deployment.
 
 Riders random-walk and ping, restaurants progress orders to READY, customers pay through the signed webhook, riders poll offers and accept after a random 1–25s delay, then pick up and deliver. The script asserts zero double assignments, capacity never exceeded, all orders DELIVERED, `active_load == COUNT(active)` when `--db-url` (or `DATABASE_URL`) is supplied, and p95 READY→offer < 2s, then prints a summary table. With `--db-url`, p95 READY→offer uses DB timestamps (SPEC §8.1, the authoritative metric); without it, p95 is approximate offer-discovery latency.
 
 ## Test log
 
-Local run (`pytest -q`):
+Verified locally: `126 passed, 1 skipped`.
 
-```text
-.............................................s.......................... [ 75%]
-.......................                                                  [100%]
-100 passed, 1 skipped
-```
-
-(Exact count updates with new tests; CI runs the same suite on push with `ruff check app tests`.)
-
-CI workflow: `.github/workflows/ci.yml` runs Ruff and pytest against SQLite + a `postgres:16` service (used by the PostgreSQL migration test).
+The 1 local skip is the real-PostgreSQL migration proof, which runs only when `TEST_DATABASE_URL` is set (`tests/test_migrations.py`). CI (`.github/workflows/ci.yml`) provisions `postgres:16`, sets `TEST_DATABASE_URL` automatically, and runs Ruff plus the full suite including that migration test — see the repository Actions tab for the latest CI result.
 
 ### Simulator run (live) — 2026-12-22
 
@@ -205,7 +196,7 @@ RESULT: PASS
 
 Render web service (one deployable):
 
-- Build: `pip install -e .`
+- Build: `python -m pip install .`
 - Start: `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`
 - Health check path: `/health`
 - Set all required env vars from the table above; keep `EVAL_ENABLED=true` for the evaluation window and `WEBHOOK_SECRET=whsec_aiopen_r2_test`.
@@ -217,7 +208,6 @@ Render web service (one deployable):
 **Bash (macOS/Linux):**
 `until curl -fsS https://tomato-live-api-6e68.onrender.com/health >/dev/null 2>&1; do sleep 15; done; echo "service awake"`
 
-Live deployment: use the wake command above + `/docs` and the documented endpoints. DB-invariant and p95 checks require `--db-url` to be the SAME database the target API uses, so they only apply when testing your own deployment.
 - In-process worker loops (dispatch jobs, offer timeouts, write-behind, sweeper, delay classifier) start automatically in the FastAPI lifespan; no separate worker dyno is required.
 - Redis is a speed layer: when Redis is down or quota-exhausted, rider location pings fall back to a direct Postgres `riders` update (still 200), dispatch uses Postgres `riders.last_*`, tracking polls Postgres every 3s with the same SSE events, the offline sweeper still marks stale riders offline, and write-behind/sweeper warnings are throttled to one line per 60s. PostgreSQL remains the source of truth.
 - Rate limiter Redis errors fail open (allow the request and log a warning): availability over strictness.
