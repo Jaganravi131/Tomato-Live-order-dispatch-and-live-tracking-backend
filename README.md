@@ -102,7 +102,7 @@ merge. All deployment, environment configuration, and operations
 were done manually by me.
 
 
-- **Coding assistant:** OpenCode with the DeepSeek V4.1 Flash (free) model was used throughout slices S1–S7 as a pair-programmer for code generation, test scaffolding, debugging, and documentation drafts.
+- **Coding assistant:** OpenCode with the DeepSeek V4.1 Flash (free) model was used throughout slices S1–S7 as a pair-programmer for code generation and final edits and modification with llmarena Agent mode for test scaffolding, debugging, and documentation drafts.
 - **Runtime product AI:** Groq `llama-3.3-70b-versatile` (temperature 0.2) for the `POST /api/support/ask` tool-calling loop and delay-reason classification confirmation. The deterministic fallback runs the same scoped tools and template renderer when Groq is unavailable, so M7 never depends on model availability.
 - **Verified by hand:**
   - Every code change was reviewed and exercised through local `pytest`, `ruff check`, and `ruff format --check`.
