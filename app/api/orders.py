@@ -74,6 +74,7 @@ async def create_order(
                 409, "IDEMPOTENCY_CONFLICT", "Idempotency key was used with a different payload"
             )
         return JSONResponse(
+            status_code=201,
             content=OrderResponse.model_validate(existing).model_dump(mode="json"),
             headers={"Idempotent-Replayed": "true"},
         )
@@ -114,6 +115,7 @@ async def create_order(
                 409, "IDEMPOTENCY_CONFLICT", "Idempotency key was used with a different payload"
             )
         return JSONResponse(
+            status_code=201,
             content=OrderResponse.model_validate(existing).model_dump(mode="json"),
             headers={"Idempotent-Replayed": "true"},
         )

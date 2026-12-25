@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 
 from app import db, redis
 from app.api import auth, eval, health, offers, orders, payments, riders, support, track
@@ -101,6 +102,27 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     register_error_handlers(app)
+
+    @app.get("/", include_in_schema=False, response_class=HTMLResponse)
+    async def root() -> str:
+        return (
+            "<!doctype html>"
+            '<html lang="en"><head><meta charset="utf-8">'
+            "<title>Tomato Live</title>"
+            "<style>"
+            "body{font-family:system-ui,sans-serif;max-width:42rem;margin:4rem auto;padding:0 1rem;color:#111}"
+            "a{color:#c0392b;text-decoration:none}a:hover{text-decoration:underline}"
+            "ul{line-height:1.8}"
+            "</style></head><body>"
+            "<h1>Tomato Live</h1>"
+            "<p>Order dispatch and live tracking backend.</p>"
+            "<ul>"
+            '<li><a href="/docs">API Documentation (/docs)</a></li>'
+            '<li><a href="/health">Health Check (/health)</a></li>'
+            '<li><a href="https://github.com/Jaganravi131/Tomato-Live-order-dispatch-and-live-tracking-backend">'
+            "GitHub Repository</a></li>"
+            "</ul></body></html>"
+        )
 
     for router in (
         auth.router,

@@ -87,8 +87,8 @@ Response shape is fixed: `{riders:[{id,token,capacity}], restaurants:[{id,token}
 | G2 | Black-box HTTP simulator (`scripts/simulate.py`) | ✅ Done | `tests/test_simulator_smoke.py` |
 | S8a | Bonus: Redis token-bucket rate limiting (global/location/support) | ✅ Done | `tests/test_rate_limit.py` |
 | S8b | Bonus: surge-aware candidate ordering (geohash demand/idle ratio) | ✅ Done | `tests/test_surge.py` |
+| S8c | Bonus: Batched offers (2 orders / 1 rider) — `batch_with` pairing, atomic all-or-nothing accept, sweeper expiry | ✅ Done | `tests/test_batching.py` |
 | V4 | Redis-optional degraded mode (Postgres fallback for location, sweeper, SSE polling, throttled logs) | ✅ Done | `tests/test_v4_degraded.py` |
-| Bonus | Batching, token denylist, silent-rider re-dispatch | ⏳ Backlog | Not started; see SPEC §15 |
 
 ## AI usage log
 
@@ -110,6 +110,8 @@ were done manually by me.
   - Migrations were verified against a local PostgreSQL 19 instance (`alembic upgrade head` from empty DB) and in CI against `postgres:16`.
   - No secrets were generated or committed by AI; `.env.example` lists names only.
   - The simulator was smoke-tested against the in-process ASGI app (`tests/test_simulator_smoke.py`).
+
+For the later bonus and hardening rounds (S8a–S8c and V1–V7), I used AI coding assistants to draft code, migrations, regression tests, and documentation updates covering Redis token-bucket rate limiting, surge-aware candidate ordering, batched offers (`batch_with`), payment and eval fixes, retry/index hardening, Redis-optional degraded mode, SSE session release and monotonic heartbeat fixes, and the simulator foreign-order guard. I reviewed every diff under strict scope guards, required prove-fail-first tests for bug fixes, and gated every pull request on local `pytest`/`ruff` checks and GitHub CI (including the PostgreSQL migration job). All live verification, deployment decisions, and final sign-off remained mine, and every line ships with my review.
 
 ## SSE usage examples
 
